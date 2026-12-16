@@ -2663,7 +2663,6 @@ class _HomeScreenState extends State<HomeScreen> {
     SavingsSummaryModel? selected,
   ) {
     final schemeId = scheme.id.toString();
-    final selectedId = _savingsIdOf(selected ?? instances.first) ?? '';
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -2711,16 +2710,6 @@ class _HomeScreenState extends State<HomeScreen> {
             },
           ),
         ),
-        if (selectedId.isNotEmpty) ...[
-          const SizedBox(height: 6),
-          Padding(
-            padding: const EdgeInsets.only(left: 4),
-            child: Text(
-              'ID: $selectedId',
-              style: _poppins(10.5, FontWeight.w500, const Color(0xFF5A4630)),
-            ),
-          ),
-        ],
       ],
     );
   }
