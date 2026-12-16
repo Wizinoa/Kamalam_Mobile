@@ -219,9 +219,37 @@ class _ConfirmPurchaseScreenState
     }
   }
 
-  void _handlePaymentSuccess(
+  Future<void> _handlePaymentSuccess(
     PaymentSuccessResponse response,
-  ) {
+  ) async {
+    final orderId = response.orderId ?? '';
+    final paymentId = response.paymentId ?? '';
+    final signature = response.signature ?? '';
+
+    // Verify with backend so the transaction is marked success even if
+    // the webhook is delayed or not configured.
+    if (orderId.isNotEmpty && paymentId.isNotEmpty) {
+      final paymentProvider = context.read<PaymentProvider>();
+
+      var status = await paymentProvider.verifyInstantPayment(
+        orderId: orderId,
+        paymentId: paymentId,
+        signature: signature,
+      );
+
+      // 202 = authorized but not captured yet -> wait and retry once
+      if (status == 202) {
+        await Future.delayed(const Duration(seconds: 3));
+        if (!mounted) return;
+        status = await paymentProvider.verifyInstantPayment(
+          orderId: orderId,
+          paymentId: paymentId,
+          signature: signature,
+        );
+      }
+    }
+
+    if (!mounted) return;
     _showMessage("Payment Successful");
 
     Navigator.pushReplacement(

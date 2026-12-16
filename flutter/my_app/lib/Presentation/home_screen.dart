@@ -5,17 +5,25 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:intl/intl.dart';
+import 'package:my_app/Api/cashback_api.dart';
+import 'package:my_app/Api/monthly_status_api.dart';
+import 'package:my_app/Api/savings_overview_api.dart';
+import 'package:my_app/Models/monthly_status_models.dart';
 import 'package:my_app/Models/savings_models.dart';
+import 'package:my_app/Models/savings_overview_models.dart';
 import 'package:my_app/Presentation/about_digigold_screen.dart';
 import 'package:my_app/Presentation/payment_screen.dart';
 import 'package:my_app/Presentation/kyc_screen.dart';
+import 'package:my_app/Presentation/monthly_scheme_form_screen.dart';
 import 'package:my_app/Providers/banner_provider.dart';
 import 'package:my_app/Providers/gold_Provider.dart';
 import 'package:my_app/Providers/savings_details_provider.dart';
 import 'package:my_app/Providers/savings_history_provider.dart';
 import 'package:my_app/Providers/scheme_provider.dart';
+import 'package:my_app/Providers/user_provider.dart';
 import 'package:my_app/Utils/back_screen.dart';
 import 'package:my_app/Utils/bottom_navigation.dart';
+import 'package:my_app/Utils/local_storage.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:youtube_player_flutter/youtube_player_flutter.dart';
@@ -42,6 +50,12 @@ class _DashboardSchemeTabData {
 class _HomeScreenState extends State<HomeScreen> {
   // ── Banner popup ──
   bool _popupShown = false;
+
+  // ── KYC popup (shown once per session when profile has no mobile) ──
+  bool _kycPopupShown = false;
+
+  // ── Welcome bonus popup (shown once per session when backend says so) ──
+  bool _welcomeBonusShown = false;
   static const Duration _popupDelay = Duration(seconds: 2);
   static const Duration _popupSlide = Duration(milliseconds: 650);
 
@@ -52,8 +66,27 @@ class _HomeScreenState extends State<HomeScreen> {
   int _dashboardPage = 0;
   int _dashboardSelectedTabIndex = 0;
 
+  // ── Monthly dashboard: scheme names from /savings/overview ──
+  // Tap Monthly -> scheme buttons -> "Monthly Scheme N" chips -> cards.
+  List<SavingsOverviewScheme> _monthlyOverviewSchemes = [];
+  bool _monthlyOverviewLoading = false;
+  bool _monthlyOverviewLoaded = false;
+  // schemeId of the selected scheme product; null = show all monthly items.
+  String? _selectedMonthlySchemeId;
+
+  // Monthly dashboard: instance rows ("Monthly Scheme 1", "2", ...) of the
+  // selected scheme product from
+  // GET /savings/overview?schemeType=monthly&schemeId=... (level "instances").
+  List<SavingsOverviewInstance> _monthlyInstances = [];
+  bool _monthlyInstancesLoading = false;
+  // schemeId the current _monthlyInstances belongs to (null = not fetched).
+  String? _monthlyInstancesFor;
+
   // ── Metal price carousel ──
-  final PageController _metalController = PageController(viewportFraction: 1);
+  final PageController _metalController = PageController
+  
+  
+  (viewportFraction: 1);
   int _metalPage = 0;
 
   static const Color _maroonLeft = Color(0xFFC6003A);
@@ -76,6 +109,10 @@ class _HomeScreenState extends State<HomeScreen> {
   // ── Saving Schemes: Gold / Silver dropdown ──
   static const List<String> _metals = ['Gold', 'Silver'];
   String _selectedMetal = 'Gold';
+
+  // Selected instance chip inside the Monthly card (key = scheme id,
+  // value = the chosen row's UserSavings _id). null = first instance.
+  final Map<String, String?> _monthlySchemeInstances = {};
 
   bool get _isSilverSelected => _selectedMetal == 'Silver';
 
@@ -154,6 +191,141 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  /// Shows a one-time KYC popup on the home screen when the profile has
+  /// no mobile number. "Verify Now" opens the KYC screen.
+  void _maybeShowKycPopup() {
+    if (_kycPopupShown || !mounted) return;
+    // Don't pop up over another screen the user has already opened.
+    if (!(ModalRoute.of(context)?.isCurrent ?? true)) return;
+
+    final user = Provider.of<UserProvider>(context, listen: false).user;
+    if ((user?.mobile ?? '').trim().isNotEmpty) return;
+
+    _kycPopupShown = true;
+
+    showDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      builder: (dialogContext) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: Row(
+          children: [
+            Container(
+              width: 40,
+              height: 40,
+              decoration: const BoxDecoration(
+                shape: BoxShape.circle,
+                color: Color(0xFFFFF4F7),
+              ),
+              child: const Icon(
+                Icons.verified_user_outlined,
+                color: _maroonLeft,
+                size: 22,
+              ),
+            ),
+            const SizedBox(width: 10),
+            const Expanded(
+              child: Text('KYC Required', style: TextStyle(fontSize: 17)),
+            ),
+          ],
+        ),
+        content: const Text(
+          'Please add your mobile number to complete KYC and continue.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('Later'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: _maroonLeft),
+            onPressed: () {
+              Navigator.of(dialogContext).pop();
+              Navigator.of(context).push(
+                MaterialPageRoute(builder: (_) => const KYCScreen()),
+              );
+            },
+            child: const Text('Verify Now'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Welcome bonus popup: GET /api/v1/cashback/welcome-bonus. When the
+  /// backend says show=true, greets the user once per session with the
+  /// bonus amount (e.g. ₹500 on initial login).
+  Future<void> _maybeShowWelcomeBonus() async {
+    if (_welcomeBonusShown || !mounted) return;
+    if (!(ModalRoute.of(context)?.isCurrent ?? true)) return;
+
+    WelcomeBonus bonus;
+    try {
+      bonus = await CashbackApi.fetchWelcomeBonus();
+    } catch (_) {
+      return;
+    }
+    if (!bonus.show || !mounted || _welcomeBonusShown) return;
+    if (!(ModalRoute.of(context)?.isCurrent ?? true)) return;
+
+    _welcomeBonusShown = true;
+    final amount = bonus.amount == bonus.amount.truncate()
+        ? bonus.amount.toStringAsFixed(0)
+        : bonus.amount.toStringAsFixed(2);
+
+    showDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      builder: (dialogContext) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 64,
+              height: 64,
+              decoration: const BoxDecoration(
+                shape: BoxShape.circle,
+                gradient: LinearGradient(
+                  colors: [Color(0xFF3A0013), Color(0xFFD1004C)],
+                ),
+              ),
+              child: const Icon(
+                Icons.card_giftcard,
+                color: Color(0xFFF4BE45),
+                size: 32,
+              ),
+            ),
+            const SizedBox(height: 14),
+            Text(
+              'Congratulations!',
+              style: _poppins(17, FontWeight.w700, const Color(0xFF2B1A0A)),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              'You got ₹$amount welcome bonus on your first login.',
+              textAlign: TextAlign.center,
+              style: _poppins(12.5, FontWeight.w500, const Color(0xFF8A7A5C)),
+            ),
+          ],
+        ),
+        actionsAlignment: MainAxisAlignment.center,
+        actions: [
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: _maroonLeft,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(20),
+              ),
+            ),
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('Yay!'),
+          ),
+        ],
+      ),
+    );
+  }
+
   /// Loads (or reloads) everything shown on the home screen.
   Future<void> _loadAll() async {
     final gold = Provider.of<GoldPriceProvider>(context, listen: false);
@@ -164,12 +336,27 @@ class _HomeScreenState extends State<HomeScreen> {
 
     await Future.wait([
       // Needed to know whether a Daily / Monthly scheme is already paid.
-      Future<void>.sync(() => history.fetchSavingsHistory(_selectedMetal.toLowerCase())),
+      Future<void>.sync(
+        () => history.fetchSavingsHistory(_selectedMetal.toLowerCase()),
+      ),
       Future<void>.sync(() => gold.fetchGoldPrice()),
       Future<void>.sync(() => banners.fetchBanners()),
       Future<void>.sync(() => schemes.fetchSchemes()),
       Future<void>.sync(() => savings.fetchSavingsDetails()),
     ]);
+
+    // The dashboard monthly scheme/instance caches are lazy — drop them so
+    // the carousel refetches fresh data from /savings/overview.
+    if (mounted) {
+      setState(() {
+        _monthlyOverviewLoaded = false;
+        _monthlyOverviewSchemes = [];
+        _selectedMonthlySchemeId = null;
+        _monthlyInstances = [];
+        _monthlyInstancesLoading = false;
+        _monthlyInstancesFor = null;
+      });
+    }
   }
 
   @override
@@ -185,6 +372,14 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
     );
     Future.microtask(_loadAndShowPopup);
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final userProvider = Provider.of<UserProvider>(context, listen: false);
+      userProvider.fetchUser().then((_) async {
+        await _maybeShowWelcomeBonus();
+        _maybeShowKycPopup();
+      });
+    });
   }
 
   @override
@@ -630,6 +825,52 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   // ── Dashboard: Daily / Monthly / Anytime user savings tabs ──
+  /// Lazily fetches the monthly scheme products (names) from
+  /// GET /savings/overview?schemeType=monthly — shown as buttons above
+  /// the "Monthly Scheme N" chips on the dashboard Monthly tab.
+  void _ensureMonthlyOverviewSchemes() {
+    if (_monthlyOverviewLoaded || _monthlyOverviewLoading) return;
+    _monthlyOverviewLoading = true;
+
+    SavingsOverviewApi.getSchemes('monthly').then((schemes) {
+      if (!mounted) return;
+      setState(() {
+        _monthlyOverviewLoading = false;
+        _monthlyOverviewLoaded = true;
+        _monthlyOverviewSchemes = schemes ?? [];
+        // Auto-select the first scheme so its instances show immediately.
+        if (_selectedMonthlySchemeId == null &&
+            _monthlyOverviewSchemes.isNotEmpty) {
+          _selectedMonthlySchemeId = _monthlyOverviewSchemes.first.schemeId;
+        }
+      });
+    });
+  }
+
+  /// Lazily fetches the instances of [schemeId] the first time the monthly
+  /// dashboard needs them. Results are cached per schemeId.
+  void _ensureMonthlyInstances(String schemeId) {
+    if (schemeId.isEmpty || _monthlyInstancesFor == schemeId) return;
+    _monthlyInstancesFor = schemeId;
+    _monthlyInstancesLoading = true;
+
+    SavingsOverviewApi.getInstances('monthly', schemeId).then((instances) {
+      if (!mounted) return;
+      setState(() {
+        _monthlyInstancesLoading = false;
+        _monthlyInstances = instances ?? [];
+      });
+    });
+  }
+
+  /// The scheme product currently selected on the monthly dashboard tab.
+  SavingsOverviewScheme? get _selectedMonthlyScheme {
+    for (final s in _monthlyOverviewSchemes) {
+      if (s.schemeId == _selectedMonthlySchemeId) return s;
+    }
+    return null;
+  }
+
   Widget _dashboardCarousel(BuildContext context) {
     return Consumer<SavingsProvider>(
       builder: (context, provider, child) {
@@ -660,6 +901,11 @@ class _HomeScreenState extends State<HomeScreen> {
             return '';
           }
 
+          // schemeType is parsed on SavingsSummaryModel now; keep the
+          // dynamic fallback for older responses.
+          final fromModel = normalise(item.schemeType);
+          if (fromModel.isNotEmpty) return fromModel;
+
           try {
             final dynamic dynamicItem = item;
             final fromSchemaType = normalise(dynamicItem.schemaType);
@@ -668,8 +914,8 @@ class _HomeScreenState extends State<HomeScreen> {
             // Older SavingsSummaryModel versions may not expose schemaType.
           }
 
-          final searchableName =
-              '${item.schemeName} ${item.name}'.toLowerCase();
+          final searchableName = '${item.schemeName} ${item.name}'
+              .toLowerCase();
 
           if (searchableName.contains('monthly')) return 'monthly';
           if (searchableName.contains('anytime')) return 'anytime';
@@ -713,7 +959,180 @@ class _HomeScreenState extends State<HomeScreen> {
             // The selected tab is local to this dashboard carousel. It does
             // not change the Saving Schemes section or the selected metal.
             int selectedTab = _dashboardSelectedTabIndex;
-            final selectedItems = tabs[selectedTab].items;
+            final isMonthlyTab = selectedTab == 1;
+
+            // Monthly tab: scheme names come from /savings/overview —
+            // fetch them lazily the first time the tab is shown.
+            if (isMonthlyTab) _ensureMonthlyOverviewSchemes();
+
+            // Monthly tab: the scheme product chips come from
+            // /savings/overview (level "schemes"); the selected scheme's
+            // instances (level "instances") become the carousel cards.
+            if (isMonthlyTab && _selectedMonthlySchemeId != null) {
+              _ensureMonthlyInstances(_selectedMonthlySchemeId!);
+            }
+
+            final monthlyCards = <SavingsOverviewInstance>[
+              if (isMonthlyTab &&
+                  _monthlyInstancesFor == _selectedMonthlySchemeId)
+                ..._monthlyInstances,
+            ]..sort((a, b) => a.instanceNo.compareTo(b.instanceNo));
+
+            // Daily / Anytime keep using the flat /savings/summary rows.
+            final List<SavingsSummaryModel> selectedItems = isMonthlyTab
+                ? const <SavingsSummaryModel>[]
+                : tabs[selectedTab].items;
+
+            final int pageCount =
+                isMonthlyTab ? monthlyCards.length : selectedItems.length;
+            final bool monthlyLoading = isMonthlyTab &&
+                _selectedMonthlySchemeId != null &&
+                _monthlyInstancesLoading;
+
+            // Scheme name buttons + "Monthly Scheme N" instance chips
+            Widget monthlySubTabs() {
+              if (!isMonthlyTab) {
+                return const SizedBox.shrink();
+              }
+
+              // ── Scheme names (overview "schemes" level) ──
+              final schemeRow = _monthlyOverviewSchemes.isEmpty
+                  ? const SizedBox.shrink()
+                  : Padding(
+                      padding: const EdgeInsets.only(top: 10),
+                      child: SizedBox(
+                        height: 34,
+                        child: ListView.separated(
+                          scrollDirection: Axis.horizontal,
+                          physics: const BouncingScrollPhysics(),
+                          itemCount: _monthlyOverviewSchemes.length,
+                          separatorBuilder: (_, __) =>
+                              const SizedBox(width: 8),
+                          itemBuilder: (context, i) {
+                            final s = _monthlyOverviewSchemes[i];
+                            final on = s.schemeId == _selectedMonthlySchemeId;
+                            return GestureDetector(
+                              onTap: () {
+                                if (on) return;
+                                setTabState(() {
+                                  _selectedMonthlySchemeId = s.schemeId;
+                                  _dashboardPage = 0;
+                                  // Drop the previous scheme's instances so
+                                  // the new scheme refetches on next build.
+                                  _monthlyInstancesFor = null;
+                                  _monthlyInstances = [];
+                                  _monthlyInstancesLoading = false;
+                                });
+                                if (_dashboardController.hasClients) {
+                                  _dashboardController.jumpToPage(0);
+                                }
+                              },
+                              child: AnimatedContainer(
+                                duration: const Duration(milliseconds: 180),
+                                alignment: Alignment.center,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 14,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: on ? _maroonLeft : Colors.white,
+                                  borderRadius: BorderRadius.circular(20),
+                                  border: Border.all(
+                                    color: on
+                                        ? _maroonLeft
+                                        : const Color(0xFFE2E2E2),
+                                  ),
+                                ),
+                                child: Text(
+                                  s.schemeName.isNotEmpty
+                                      ? s.schemeName
+                                      : s.schemeCode,
+                                  style: _poppins(
+                                    11,
+                                    FontWeight.w600,
+                                    on
+                                        ? Colors.white
+                                        : const Color(0xFF555555),
+                                  ),
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                    );
+
+              if (monthlyCards.isEmpty) {
+                return schemeRow;
+              }
+
+              // Instance chips ("Monthly Scheme 1", "2", ...) jump the
+              // carousel to that instance's card.
+              final activeChip = _dashboardPage
+                  .clamp(0, monthlyCards.length - 1)
+                  .toInt();
+
+              return Column(
+                children: [
+                  schemeRow,
+                  Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: SizedBox(
+                      height: 36,
+                      child: ListView.separated(
+                        scrollDirection: Axis.horizontal,
+                        physics: const BouncingScrollPhysics(),
+                        itemCount: monthlyCards.length,
+                        separatorBuilder: (_, __) => const SizedBox(width: 8),
+                        itemBuilder: (context, i) {
+                          final inst = monthlyCards[i];
+                          final label = inst.schemeName.isNotEmpty
+                              ? inst.schemeName
+                              : 'Monthly Scheme ${inst.instanceNo}';
+                          final on = i == activeChip;
+                          return GestureDetector(
+                            onTap: () {
+                              if (on) return;
+                              setTabState(() {
+                                _dashboardPage = i;
+                              });
+                              if (_dashboardController.hasClients) {
+                                _dashboardController.jumpToPage(i);
+                              }
+                            },
+                            child: AnimatedContainer(
+                              duration: const Duration(milliseconds: 180),
+                              alignment: Alignment.center,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                              ),
+                              decoration: BoxDecoration(
+                                color: on ? _maroonLeft : Colors.white,
+                                borderRadius: BorderRadius.circular(20),
+                                border: Border.all(
+                                  color: on
+                                      ? _maroonLeft
+                                      : const Color(0xFFE2E2E2),
+                                ),
+                              ),
+                              child: Text(
+                                label,
+                                style: _poppins(
+                                  11,
+                                  FontWeight.w600,
+                                  on
+                                      ? Colors.white
+                                      : const Color(0xFF555555),
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                  ),
+                ],
+              );
+            }
 
             Widget tabButton(int index) {
               final tab = tabs[index];
@@ -771,17 +1190,6 @@ class _HomeScreenState extends State<HomeScreen> {
                             isSelected ? Colors.white : Colors.black87,
                           ),
                         ),
-                        const SizedBox(height: 2),
-                        Text(
-                          '${tab.items.length} ${tab.items.length == 1 ? 'scheme' : 'schemes'}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: _poppins(
-                            9,
-                            FontWeight.w500,
-                            isSelected ? Colors.white70 : Colors.grey.shade600,
-                          ),
-                        ),
                       ],
                     ),
                   ),
@@ -789,7 +1197,7 @@ class _HomeScreenState extends State<HomeScreen> {
               );
             }
 
-            if (selectedItems.isEmpty) {
+            if (pageCount == 0) {
               return Column(
                 children: [
                   Row(
@@ -801,7 +1209,14 @@ class _HomeScreenState extends State<HomeScreen> {
                       tabButton(2),
                     ],
                   ),
+                  monthlySubTabs(),
                   const SizedBox(height: 12),
+                  if (monthlyLoading)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 30),
+                      child: Center(child: CircularProgressIndicator()),
+                    )
+                  else
                   Container(
                     width: double.infinity,
                     padding: const EdgeInsets.symmetric(
@@ -822,7 +1237,7 @@ class _HomeScreenState extends State<HomeScreen> {
                         ),
                         const SizedBox(height: 8),
                         Text(
-                          'No ${tabs[selectedTab].title} savings found',
+                          'No ${isMonthlyTab ? 'Monthly Scheme' : tabs[selectedTab].title} savings found',
                           textAlign: TextAlign.center,
                           style: _poppins(
                             13,
@@ -858,28 +1273,37 @@ class _HomeScreenState extends State<HomeScreen> {
                     tabButton(2),
                   ],
                 ),
+                monthlySubTabs(),
                 const SizedBox(height: 12),
                 SizedBox(
                   height: 250,
                   child: PageView.builder(
-                    key: ValueKey('dashboard-tab-$selectedTab'),
+                    key: ValueKey(
+                      'dashboard-tab-$selectedTab-'
+                      '${isMonthlyTab ? (_selectedMonthlySchemeId ?? '') : ''}',
+                    ),
                     controller: _dashboardController,
-                    itemCount: selectedItems.length,
+                    itemCount: pageCount,
                     onPageChanged: (index) {
                       setTabState(() {
                         _dashboardPage = index;
                       });
                     },
                     itemBuilder: (context, index) {
-                      return _dashboardCard(context, selectedItems[index]);
+                      return isMonthlyTab
+                          ? _dashboardInstanceCard(
+                              context,
+                              monthlyCards[index],
+                            )
+                          : _dashboardCard(context, selectedItems[index]);
                     },
                   ),
                 ),
                 const SizedBox(height: 10),
                 _dotIndicator(
-                  count: selectedItems.length,
+                  count: pageCount,
                   currentPage: _dashboardPage
-                      .clamp(0, selectedItems.length - 1)
+                      .clamp(0, pageCount - 1)
                       .toInt(),
                 ),
               ],
@@ -1082,6 +1506,236 @@ class _HomeScreenState extends State<HomeScreen> {
                 const SizedBox(width: 8),
                 Text(
                   '${(data.targetAchievedPercentage > 100 ? 100 : data.targetAchievedPercentage).toStringAsFixed(0)}%',
+                  style: _poppins(10, FontWeight.w700, Colors.white),
+                ),
+              ],
+            ),
+        ],
+      ),
+    );
+  }
+
+  /// Dashboard card for one monthly scheme instance, built from the
+  /// /savings/overview "instances" level (Monthly Scheme 1, 2, ...).
+  Widget _dashboardInstanceCard(
+    BuildContext context,
+    SavingsOverviewInstance d,
+  ) {
+    final scheme = _selectedMonthlyScheme;
+    final isSilver = scheme?.assetType.toLowerCase() == 'silver';
+    final duration = scheme?.durationMonths ?? 0;
+    final progress = duration > 0
+        ? ((duration - d.remainingMonths) / duration).clamp(0.0, 1.0)
+        : 0.0;
+    final maturity = d.maturityDate == null
+        ? ''
+        : 'Matures ${DateFormat('dd MMM yy').format(d.maturityDate!)}';
+
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(20),
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: isSilver
+              ? [const Color(0xFF485563), const Color(0xFF29323C)]
+              : [_maroonRight, _maroonLeft],
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          /// TOP SECTION
+          Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      d.schemeName.isNotEmpty
+                          ? d.schemeName
+                          : 'Monthly Scheme ${d.instanceNo}',
+                      style: _poppins(16, FontWeight.w700, Colors.white),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      'ID: ${d.savingsId}',
+                      style: _poppins(10, FontWeight.w400, Colors.white70),
+                    ),
+                  ],
+                ),
+              ),
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Row(
+                    children: [
+                      Image.asset(
+                        'assets/images/logo.png',
+                        width: 18,
+                        height: 18,
+                      ),
+                      const SizedBox(width: 5),
+                      Text(
+                        'SRI KAMALAM',
+                        style: _poppins(9, FontWeight.w600, Colors.white70),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Row(
+                    children: [
+                      Container(
+                        width: 6,
+                        height: 6,
+                        margin: const EdgeInsets.only(right: 4),
+                        decoration: BoxDecoration(
+                          color: d.status == 'completed'
+                              ? Colors.green
+                              : Colors.orange,
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                      Text(
+                        (d.statusLabel.isNotEmpty
+                                ? d.statusLabel
+                                : d.status)
+                            .toUpperCase(),
+                        style: _poppins(10, FontWeight.w700, Colors.white),
+                      ),
+                    ],
+                  ),
+                  if (d.paidThisMonth) ...[
+                    const SizedBox(height: 3),
+                    Text(
+                      'PAID THIS MONTH',
+                      style: _poppins(8, FontWeight.w600, Colors.greenAccent),
+                    ),
+                  ],
+                ],
+              ),
+            ],
+          ),
+
+          const SizedBox(height: 12),
+
+          /// STATS
+          Row(
+            children: [
+              Expanded(
+                child: _glassStat(
+                  'Gold Saved',
+                  '${d.totalGold.toStringAsFixed(4)} g',
+                ),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: _glassStat(
+                  'Amount Saved',
+                  '₹${formatIndianCurrency(d.totalSavedAmount)}',
+                ),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: _glassStat(
+                  'Months Left',
+                  '${d.remainingMonths}',
+                ),
+              ),
+            ],
+          ),
+
+          const SizedBox(height: 12),
+
+          /// DIVIDER
+          Container(height: 1, color: Colors.white.withValues(alpha: 0.2)),
+
+          const SizedBox(height: 12),
+
+          /// BOTTOM SECTION
+          Row(
+            children: [
+              /// LEFT
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.white.withValues(alpha: 0.15),
+                        borderRadius: BorderRadius.circular(20),
+                      ),
+                      child: Text(
+                        'Total ${scheme?.assetType ?? 'gold'} Saved',
+                        style: _poppins(10, FontWeight.w500, Colors.white70),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Text(
+                      '${d.totalGold.toStringAsFixed(4)} g',
+                      style: _poppins(22, FontWeight.w800, Colors.white),
+                    ),
+                  ],
+                ),
+              ),
+
+              /// RIGHT
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    Text(
+                      'Scheme',
+                      style: _poppins(9, FontWeight.w400, Colors.white70),
+                    ),
+                    const SizedBox(height: 10),
+                    Text(
+                      scheme?.schemeName ?? '',
+                      textAlign: TextAlign.end,
+                      style: _poppins(11, FontWeight.w600, Colors.white),
+                    ),
+                    if (maturity.isNotEmpty) ...[
+                      const SizedBox(height: 6),
+                      Text(
+                        maturity,
+                        textAlign: TextAlign.end,
+                        style: _poppins(10, FontWeight.w500, Colors.white70),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+          ),
+
+          const SizedBox(height: 10),
+
+          /// PROGRESS (months elapsed of the scheme duration)
+          if (duration > 0)
+            Row(
+              children: [
+                Expanded(
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(4),
+                    child: LinearProgressIndicator(
+                      value: progress,
+                      minHeight: 5,
+                      backgroundColor: Colors.white24,
+                      valueColor: const AlwaysStoppedAnimation(
+                        Color(0xFF2ECC71),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  '${(progress * 100).toStringAsFixed(0)}%',
                   style: _poppins(10, FontWeight.w700, Colors.white),
                 ),
               ],
@@ -1440,10 +2094,14 @@ class _HomeScreenState extends State<HomeScreen> {
     }..remove('');
     if (txScheme.isNotEmpty && ids.contains(txScheme)) return true;
 
-    final txName =
-        (_tryField(() => tx.schemeName) ?? '').toString().trim().toLowerCase();
-    final name =
-        (_tryField(() => scheme.name) ?? '').toString().trim().toLowerCase();
+    final txName = (_tryField(() => tx.schemeName) ?? '')
+        .toString()
+        .trim()
+        .toLowerCase();
+    final name = (_tryField(() => scheme.name) ?? '')
+        .toString()
+        .trim()
+        .toLowerCase();
     return txName.isNotEmpty && txName == name;
   }
 
@@ -1465,8 +2123,9 @@ class _HomeScreenState extends State<HomeScreen> {
     keepLatest(_asDate(_tryField(() => scheme.lastDepositDate)));
 
     // 2) transaction history (success only)
-    final List<dynamic> txs =
-        context.read<SavingsHistoryProvider>().transactions;
+    final List<dynamic> txs = context
+        .read<SavingsHistoryProvider>()
+        .transactions;
     for (final tx in txs) {
       final status = (_tryField(() => tx.paymentStatus) ?? '')
           .toString()
@@ -1478,26 +2137,29 @@ class _HomeScreenState extends State<HomeScreen> {
     return last;
   }
 
-  /// true  -> Daily scheme already paid today / Monthly already paid this month.
-  /// false -> allowed to pay (Anytime schemes are never blocked).
+  /// true  -> Daily/Anytime already paid today / Monthly already paid
+  ///          this month. Monthly is checked per instance on the card.
   bool _alreadyPaidThisPeriod(dynamic scheme) {
     if (scheme.joined != true) return false;
     final type = _typeOf(scheme);
-    if (type != 'daily' && type != 'monthly') return false;
+    if (type != 'daily' && type != 'monthly' && type != 'anytime') {
+      return false;
+    }
 
     final last = _lastSuccessfulPayment(scheme);
     if (last == null) return false;
 
     final now = DateTime.now();
-    return type == 'daily' ? _isSameDay(last, now) : _isSameMonth(last, now);
+    // Daily & Anytime = once a day; Monthly = once a month.
+    return type == 'monthly' ? _isSameMonth(last, now) : _isSameDay(last, now);
   }
 
   String _paidLabel(dynamic scheme) =>
-      _typeOf(scheme) == 'daily' ? 'Paid Today' : 'Paid This Month';
+      _typeOf(scheme) == 'monthly' ? 'Paid This Month' : 'Paid Today';
 
-  String _paidMessage(dynamic scheme) => _typeOf(scheme) == 'daily'
-      ? 'Today\'s payment is already done. You can pay again tomorrow.'
-      : 'This month\'s payment is already done. You can pay again next month.';
+  String _paidMessage(dynamic scheme) => _typeOf(scheme) == 'monthly'
+      ? 'This month\'s payment is already done. You can pay again next month.'
+      : 'Today\'s payment is already done. You can pay again tomorrow.';
 
   // ============================================================
   // CLOSED SCHEMES  (status comes from fetchSavingsDetails)
@@ -1507,108 +2169,162 @@ class _HomeScreenState extends State<HomeScreen> {
 
   String _normStatus(dynamic v) => (v ?? '').toString().trim().toLowerCase();
 
-  /// Status ("active", "completed", "closed" ...) of the user's savings row
-  /// that belongs to [scheme]. Returns null when no savings row matches.
-  /// If the user has several rows for the same scheme and ANY is active,
-  /// the scheme is treated as active.
-  String? _savingsStatusOf(dynamic scheme) {
-    final List<dynamic> savings =
-        context.read<SavingsProvider>().savingsList;
-    if (savings.isEmpty) return null;
+  /// The user's rows from /savings/summary that belong to the monthly
+  /// [scheme] (one row = one "Monthly Scheme N" instance), oldest first.
+  /// Matches on the scheme id / schemeObjectId. If the app has only ONE
+  /// monthly scheme for the selected metal, every monthly row of that metal
+  /// belongs to it, so it is used as a fallback.
+  List<SavingsSummaryModel> _monthlySavingsOf(
+    dynamic scheme, {
+    bool soleMonthlyScheme = false,
+  }) {
+    final List<dynamic> savings = context.read<SavingsProvider>().savingsList;
+    if (savings.isEmpty) return const [];
 
+    // Match on every id the backend may send: Mongo _id, the "SCH-..."
+    // display code (schemeCode) and schemeId.
     final ids = <String>{
       (_tryField(() => scheme.id) ?? '').toString().trim(),
       (_tryField(() => scheme.schemeId) ?? '').toString().trim(),
+      (_tryField(() => scheme.schemeCode) ?? '').toString().trim(),
     }..remove('');
-    final schemeName = _normStatus(_tryField(() => scheme.name));
+    final metal = _selectedMetal.toLowerCase();
 
-    final statuses = <String>[];
+    // Name fallback: the backend appends " N" to schemeName for monthly
+    // instances ("Monthly Test 2" -> base "Monthly Test"), same rule the
+    // monthly scheme form uses.
+    String baseName(String n) =>
+        n.trim().toLowerCase().replaceAll(RegExp(r'\s+\d+$'), '');
+    final schemeBase = baseName(
+      (_tryField(() => scheme.name) ?? '').toString(),
+    );
+
+    final rows = <SavingsSummaryModel>[];
     for (final item in savings) {
-      final itemId = (_tryField(() => item.schemeId) ?? '').toString().trim();
-      final itemSchemeName = _normStatus(_tryField(() => item.schemeName));
-      final itemName = _normStatus(_tryField(() => item.name));
+      if (item is! SavingsSummaryModel) continue;
+      if (item.assetType.toString().toLowerCase() != metal) continue;
 
-      final matches =
-          (itemId.isNotEmpty && ids.contains(itemId)) ||
-          (schemeName.isNotEmpty &&
-              (itemSchemeName == schemeName || itemName == schemeName));
-      if (!matches) continue;
+      final dynamic d = item;
+      final rowSchemeIds = <String>{
+        item.schemeId.trim(),
+        (_tryField(() => d.schemeObjectId) ?? '').toString().trim(),
+        (_tryField(() => d.schemeCode) ?? '').toString().trim(),
+      }..remove('');
+      final matchesId = rowSchemeIds.any(ids.contains);
 
-      statuses.add(_normStatus(_tryField(() => item.status)));
+      final type =
+          (_tryField(() => d.schemeType) ?? _tryField(() => d.schemaType) ?? '')
+              .toString()
+              .toLowerCase();
+      final looksMonthly =
+          type == 'monthly' ||
+          (type.isEmpty && item.schemeName.toLowerCase().contains('monthly'));
+
+      final matchesName =
+          looksMonthly &&
+          schemeBase.isNotEmpty &&
+          baseName(item.schemeName) == schemeBase;
+
+      if (matchesId || matchesName || (soleMonthlyScheme && looksMonthly)) {
+        rows.add(item);
+      }
     }
 
-    if (statuses.isEmpty) return null;
-    if (statuses.contains('active')) return 'active';
-    return statuses.first.isEmpty ? 'closed' : statuses.first;
+    rows.sort((a, b) {
+      final an = a.instanceNo ?? 1 << 30;
+      final bn = b.instanceNo ?? 1 << 30;
+      if (an != bn) return an.compareTo(bn);
+      return a.startDate.compareTo(b.startDate);
+    });
+    return rows;
   }
 
-  /// true -> the user joined this scheme but its savings status is NOT active.
-  bool _isSchemeClosed(dynamic scheme) {
-    if (scheme.joined != true) return false;
-    final status = _savingsStatusOf(scheme);
-    return status != null && status != 'active';
+  /// The savings id of a /savings/summary row (e.g. "SAV000010").
+  /// Falls back to the UserSavings _id if the model has no `savingsId`.
+  String? _savingsIdOf(SavingsSummaryModel row) {
+    final dynamic r = row;
+    final id = (_tryField(() => r.savingsId) ?? '').toString().trim();
+    if (id.isNotEmpty) return id;
+    return row.userSavingsObjectId;
+  }
+
+  /// The id POST /api/v1/monthly/pay expects as `userSavingsId`:
+  /// the UserSavings Mongo _id (userSavingsObjectId). The "SAV..." code
+  /// is only a fallback when the backend did not send the object id.
+  String? _monthlyUserSavingsId(SavingsSummaryModel row) {
+    final id = row.userSavingsObjectId.trim();
+    if (id.isNotEmpty) return id;
+    return _savingsIdOf(row);
   }
 
   /// JOIN NOW / PAY NOW button.
-  ///  - Already joined  ("Pay Now")  -> straight to the payment screen.
-  ///  - Not joined yet  ("Join Now")  -> KYC screen first.
-  ///  - Closed scheme                -> payment is blocked.
-  void _startScheme(dynamic scheme) {
+  ///  - Mobile missing (null / empty) -> KYC screen first.
+  ///  - Mobile present              -> payment screen directly (no KYC).
+  ///  - Schemes are never "closed" here -> payment is always allowed.
+  Future<void> _startScheme(
+    dynamic scheme, {
+    int? schemeInstance,
+    String? savingsId,
+  }) async {
     final isSilver = scheme.assetType.toString().toLowerCase() == 'silver';
-    final bool isJoined = scheme.joined == true;
 
-    if (isJoined) {
-      // ⛔ Closed scheme (status is not "active") -> no payment
-      if (_isSchemeClosed(scheme)) {
-        ScaffoldMessenger.of(context)
-          ..hideCurrentSnackBar()
-          ..showSnackBar(
-            const SnackBar(
-              content: Text('This scheme is closed. Payment is not available.'),
-            ),
-          );
-        return;
-      }
+    // Fresh user data so the mobile check is up to date.
+    final userProvider = Provider.of<UserProvider>(context, listen: false);
+    await userProvider.fetchUser();
+    final mobile = userProvider.user?.mobile.trim() ?? '';
 
-      // ✅ Daily = one payment a day, Monthly = one payment a month
-      if (_alreadyPaidThisPeriod(scheme)) {
-        ScaffoldMessenger.of(context)
-          ..hideCurrentSnackBar()
-          ..showSnackBar(SnackBar(content: Text(_paidMessage(scheme))));
-        return;
-      }
-
-      // ✅ PAY NOW -> payment screen directly (no KYC)
-      Navigator.of(context)
-          .push(
-            MaterialPageRoute(
-              builder: (_) => DidigoldScreen(
-                isSilverScheme: isSilver,
-                schemeId: scheme.id,
-                name: scheme.name,
-                maturityDate: scheme.maturityDate,
-                purity: _purityOfScheme(scheme),
-              ),
-            ),
-          )
-          .then((_) {
-            // Refresh so the button shows "Paid" right after a payment.
-            if (mounted) _loadAll();
-          });
+    // Mobile missing -> KYC flow, but only ONCE per install.
+    // If the user already saw KYC (and skipped / never paid),
+    // don't push them to it again — go straight to payment.
+    if (mobile.isEmpty && !(await LocalStorage.wasKycPrompted())) {
+      await LocalStorage.markKycPrompted();
+      if (!mounted) return;
+      Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (_) => KYCScreen(
+            isSilverScheme: isSilver,
+            schemeId: scheme.id,
+            name: scheme.name,
+            maturityDate: scheme.maturityDate,
+          ),
+        ),
+      );
       return;
     }
 
-    // JOIN NOW -> KYC flow
-    Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (_) => KYCScreen(
-          isSilverScheme: isSilver,
-          schemeId: scheme.id,
-          name: scheme.name,
-          maturityDate: scheme.maturityDate,
-        ),
-      ),
-    );
+    // Mobile present -> payment screen (same guards as a joined scheme)
+
+    // ✅ Daily & Anytime = one payment a day. Monthly = one payment per
+    // instance per month (blocked on the card via paidThisMonth /
+    // canPayThisMonth from /savings/summary).
+    final schemeType = _typeOf(scheme);
+    if ((schemeType == 'daily' || schemeType == 'anytime') &&
+        _alreadyPaidThisPeriod(scheme)) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text(_paidMessage(scheme))));
+      return;
+    }
+
+    if (!mounted) return;
+    Navigator.of(context)
+        .push(
+          MaterialPageRoute(
+            builder: (_) => DidigoldScreen(
+              isSilverScheme: isSilver,
+              schemeId: scheme.id,
+              name: scheme.name,
+              maturityDate: scheme.maturityDate,
+              purity: _purityOfScheme(scheme),
+              schemeInstance: schemeInstance,
+              savingsId: savingsId,
+            ),
+          ),
+        )
+        .then((_) {
+          // Refresh so the button shows "Paid" right after a payment.
+          if (mounted) _loadAll();
+        });
   }
 
   /// KNOW MORE button -> About screen.
@@ -1717,8 +2433,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
         // ── One DAILY card per scheme ──
         Widget buildDaily(dynamic d) {
-          final closed = _isSchemeClosed(d);
-          final paid = !closed && _alreadyPaidThisPeriod(d);
+          final paid = _alreadyPaidThisPeriod(d);
           final dailyPoints = [
             'Start from as low as ₹${d.minDailyDeposit}',
             'Automatic daily savings',
@@ -1729,14 +2444,11 @@ class _HomeScreenState extends State<HomeScreen> {
             description:
                 'Save a small amount daily to build your ${_assetLabel(d)} savings.',
             points: dailyPoints,
-            buttonText: closed
-                ? 'Closed'
-                : (paid
-                      ? _paidLabel(d)
-                      : (d.joined == true ? 'Pay Now' : 'Join Now')),
+            buttonText: paid
+                ? _paidLabel(d)
+                : (d.joined == true ? 'Pay Now' : 'Join Now'),
             isJoined: d.joined == true,
-            isClosed: closed,
-            disabled: closed || paid,
+            disabled: paid,
             icon: Icons.savings_outlined,
             illustration: 'assets/images/scheme_daily.png',
             gradient: darkGradient,
@@ -1752,36 +2464,127 @@ class _HomeScreenState extends State<HomeScreen> {
           );
         }
 
-        // ── One MONTHLY card per scheme ──
+        // ── ONE MONTHLY card per scheme ──
+        // Inside the card: a horizontal scroll list of the user's instances
+        // (rows of /savings/summary). The selected instance decides which
+        // savings id is sent when Pay Now is tapped.
         Widget buildMonthly(dynamic m) {
-          final closed = _isSchemeClosed(m);
-          final paid = !closed && _alreadyPaidThisPeriod(m);
+          final allRows = _monthlySavingsOf(
+            m,
+            soleMonthlyScheme: monthlySchemes.length == 1,
+          );
+
+          // Show every instance the backend returns (paid or not) so a
+          // newly added "Monthly Scheme N" is visible right away.
+          final rows = allRows;
+
+          // Next "Monthly Scheme N": backend numbers ALL rows (paid or not).
+          final nextNo = allRows.length + 1;
+
+          // Selected instance = tapped chip, else the first one.
+          final storedId = _monthlySchemeInstances[m.id.toString()];
+          SavingsSummaryModel? selectedRow;
+          for (final r in rows) {
+            if (r.userSavingsObjectId == storedId) {
+              selectedRow = r;
+              break;
+            }
+          }
+          selectedRow ??= rows.isEmpty ? null : rows.first;
+          final row = selectedRow;
+
           final months = _monthsOf(m);
           final monthlyPoints = [
             'Invest ₹${m.minDailyDeposit} monthly for $months months',
             'One time lock-in period',
             'Higher ${_assetLabel(m)} savings',
           ];
+
+          // Monthly = one payment per instance per month. The backend
+          // /savings/summary already flags it: paidThisMonth / canPayThisMonth.
+          final isJoined = row != null || m.joined == true;
+          final paidThisMonth = row != null &&
+              (row.paidThisMonth || !row.canPayThisMonth);
+
           return _schemeTypeCard(
             title: 'Monthly $_selectedMetal Scheme',
             description:
                 'One time payment for $months months with lock-in period.',
             points: monthlyPoints,
-            buttonText: closed
-                ? 'Closed'
-                : (paid
-                      ? _paidLabel(m)
-                      : (m.joined == true ? 'Pay Now' : 'Join Now')),
-            isJoined: m.joined == true,
-            isClosed: closed,
-            disabled: closed || paid,
+            buttonText: paidThisMonth
+                ? 'Paid This Month'
+                : (isJoined ? 'Pay Now' : 'Join Now'),
+            isJoined: isJoined,
+            disabled: paidThisMonth,
             icon: Icons.calendar_month_rounded,
             illustration: 'assets/images/scheme_monthly.png',
             gradient: lightGradient,
             lightCard: true,
             accent: lightAccent,
             buttonGradient: lightButton,
-            onTap: () => _startScheme(m),
+            // Scrollable list of the user's schemes, inside the card.
+            extraContent: rows.isEmpty
+                ? null
+                : _monthlySchemeSelector(m, lightAccent, rows, row),
+            // Extra button that opens the monthly scheme form (new instance).
+            showMonthlySchemeButton: isJoined,
+            monthlySchemeButtonText: 'Monthly Scheme $nextNo',
+            onMonthlyScheme: () async {
+              // Form returns the picked scheme + "Monthly Scheme N" number.
+              final selection = await Navigator.of(context)
+                  .push<MonthlySchemeSelection>(
+                    MaterialPageRoute(
+                      builder: (_) => MonthlySchemeFormScreen(
+                        preselectedSchemeId: m.id.toString(),
+                      ),
+                    ),
+                  );
+              if (selection == null || !mounted) return;
+
+              final s = selection.scheme;
+              Navigator.of(context)
+                  .push(
+                    MaterialPageRoute(
+                      builder: (_) => DidigoldScreen(
+                        isSilverScheme: s.assetType.toLowerCase() == 'silver',
+                        schemeId: s.id,
+                        name: s.name,
+                        maturityDate: s.maturityDate,
+                        purity: _purityOfScheme(s),
+                        schemeInstance: selection.instance,
+                      ),
+                    ),
+                  )
+                  .then((_) {
+                    if (mounted) _loadAll();
+                  });
+            },
+            onTap: () {
+              // Already paid this month -> block before opening payment.
+              if (paidThisMonth) {
+                ScaffoldMessenger.of(context)
+                  ..hideCurrentSnackBar()
+                  ..showSnackBar(
+                    SnackBar(
+                      content: Text(
+                        'This month\'s payment is already done for this '
+                        'scheme. You can pay again next month.',
+                      ),
+                    ),
+                  );
+                return;
+              }
+              // Pay Now -> send the SELECTED instance's savings id.
+              // No instance -> new enrollment (no savings id).
+              _startScheme(
+                m,
+                schemeInstance: row?.instanceNo,
+                // /monthly/pay needs the UserSavings _id, not "SAV...".
+                savingsId: row == null ? null : _monthlyUserSavingsId(row),
+              );
+            },
+            // The card icon opens the paid-instances popup instead.
+            onIconTap: () => _showMonthlyStatusPopup(m),
             onKnowMore: () => _knowMoreScheme(
               scheme: m,
               title: 'Monthly $_selectedMetal Scheme',
@@ -1792,7 +2595,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
         // ── One ANYTIME card per backend scheme (no static default) ──
         Widget buildAnytime(dynamic a) {
-          final closed = _isSchemeClosed(a);
+          final paid = _alreadyPaidThisPeriod(a);
           final anytimePoints = [
             'Start from as low as ₹${a.minDailyDeposit}',
             'No fixed schedule',
@@ -1802,20 +2605,19 @@ class _HomeScreenState extends State<HomeScreen> {
             title: 'Anytime $_selectedMetal Scheme',
             description: 'Save at your convenience with flexible deposits.',
             points: anytimePoints,
-            buttonText: closed
-                ? 'Closed'
+            buttonText: paid
+                ? _paidLabel(a)
                 : (a.joined == true ? 'Pay Now' : 'Join Now'),
             isJoined: a.joined == true,
-            isClosed: closed,
-            disabled: closed,
+            disabled: paid,
             icon: Icons.account_balance_wallet_rounded,
             illustration: 'assets/images/scheme_anytime.png',
             gradient: darkGradient,
             lightCard: false,
             accent: accent,
             buttonGradient: lightButton,
-            // Joined -> payment screen (blocked when closed).
-            // Not joined -> KYC screen.
+            // Joined -> payment screen.
+            // Not joined -> KYC screen (first time only).
             onTap: () => _startScheme(a),
             onKnowMore: () => _knowMoreScheme(
               scheme: a,
@@ -1851,11 +2653,413 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  /// Horizontal scroll list INSIDE the monthly card: one chip per user
+  /// instance ("Monthly Scheme 1", "Monthly Scheme 2", ...), taken from
+  /// /savings/summary. The selected chip's savings id is sent on Pay Now.
+  Widget _monthlySchemeSelector(
+    dynamic scheme,
+    Color accent,
+    List<SavingsSummaryModel> instances,
+    SavingsSummaryModel? selected,
+  ) {
+    final schemeId = scheme.id.toString();
+    final selectedId = _savingsIdOf(selected ?? instances.first) ?? '';
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SizedBox(
+          height: 38,
+          child: ListView.separated(
+            scrollDirection: Axis.horizontal,
+            physics: const BouncingScrollPhysics(),
+            itemCount: instances.length,
+            separatorBuilder: (_, __) => const SizedBox(width: 8),
+            itemBuilder: (context, index) {
+              final row = instances[index];
+              final isSelected =
+                  row.userSavingsObjectId == selected?.userSavingsObjectId;
+              final label = 'Monthly Scheme ${row.instanceNo ?? index + 1}';
+
+              return GestureDetector(
+                onTap: () {
+                  setState(() {
+                    _monthlySchemeInstances[schemeId] = row.userSavingsObjectId;
+                  });
+                },
+                child: AnimatedContainer(
+                  duration: const Duration(milliseconds: 180),
+                  alignment: Alignment.center,
+                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                  decoration: BoxDecoration(
+                    color: isSelected ? accent : Colors.white,
+                    borderRadius: BorderRadius.circular(20),
+                    border: Border.all(
+                      color: isSelected ? accent : const Color(0xFFE2E2E2),
+                    ),
+                  ),
+                  child: Text(
+                    label,
+                    style: _poppins(
+                      11,
+                      FontWeight.w600,
+                      isSelected ? Colors.white : const Color(0xFF555555),
+                    ),
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+        if (selectedId.isNotEmpty) ...[
+          const SizedBox(height: 6),
+          Padding(
+            padding: const EdgeInsets.only(left: 4),
+            child: Text(
+              'ID: $selectedId',
+              style: _poppins(10.5, FontWeight.w500, const Color(0xFF5A4630)),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  /// Card icon on a monthly scheme: fetches
+  /// GET /api/v1/monthly/status/`<schemeId>` (level "schemes" -> one entry
+  /// per "Monthly Scheme N" instance) and shows ONE popup. The instances
+  /// are tap buttons; tapping one fetches its details
+  /// (?savingsId=`<userSavingsId>`, level "details") inline below.
+  Future<void> _showMonthlyStatusPopup(dynamic scheme) async {
+    String pick(dynamic Function() f) =>
+        (_tryField(f) ?? '').toString().trim();
+    var schemeId = pick(() => scheme.id);
+    if (schemeId.isEmpty) schemeId = pick(() => scheme.schemeCode);
+    if (schemeId.isEmpty) schemeId = pick(() => scheme.schemeId);
+
+    SavingsStatusData status;
+    try {
+      status = await MonthlyStatusApi.fetchStatus(schemeId);
+    } catch (e) {
+      debugPrint("Monthly status error ($schemeId): $e");
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text("Failed to load monthly schemes: $e")),
+      );
+      return;
+    }
+    if (!mounted) return;
+
+    final instances = status.instances;
+
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) {
+        SavingsStatusInstance? selected;
+        SavingsStatusData? details;
+        var detailsLoading = false;
+        var detailsError = '';
+
+        Future<void> loadDetails(
+          StateSetter setDialogState,
+          SavingsStatusInstance inst,
+        ) async {
+          setDialogState(() {
+            selected = inst;
+            details = null;
+            detailsLoading = true;
+            detailsError = '';
+          });
+          try {
+            final d = await MonthlyStatusApi.fetchStatus(
+              schemeId,
+              savingsId: inst.userSavingsId,
+            );
+            if (!dialogContext.mounted) return;
+            setDialogState(() {
+              details = d;
+              detailsLoading = false;
+            });
+          } catch (e) {
+            if (!dialogContext.mounted) return;
+            setDialogState(() {
+              detailsLoading = false;
+              detailsError = e.toString();
+            });
+          }
+        }
+
+        return StatefulBuilder(
+          builder: (context, setDialogState) {
+            return Dialog(
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(20),
+              ),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 380),
+                child: Padding(
+                  padding: const EdgeInsets.all(18),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              status.schemeName.isEmpty
+                                  ? 'Monthly Scheme'
+                                  : status.schemeName,
+                              style: _poppins(
+                                16,
+                                FontWeight.w700,
+                                const Color(0xFF2B1A0A),
+                              ),
+                            ),
+                          ),
+                          IconButton(
+                            onPressed: () => Navigator.pop(dialogContext),
+                            icon: const Icon(Icons.close, size: 20),
+                            visualDensity: VisualDensity.compact,
+                          ),
+                        ],
+                      ),
+                      Text(
+                        '${instances.length} scheme${instances.length == 1 ? '' : 's'}',
+                        style: _poppins(
+                          11.5,
+                          FontWeight.w500,
+                          const Color(0xFF8A7A5C),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+
+                      // ── Instance tap buttons ──
+                      if (instances.isEmpty)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 24),
+                          child: Center(
+                            child: Text(
+                              'No monthly schemes found',
+                              style: _poppins(
+                                12.5,
+                                FontWeight.w500,
+                                const Color(0xFF8A7A5C),
+                              ),
+                            ),
+                          ),
+                        )
+                      else
+                        SizedBox(
+                          height: 38,
+                          child: ListView.separated(
+                            scrollDirection: Axis.horizontal,
+                            physics: const BouncingScrollPhysics(),
+                            itemCount: instances.length,
+                            separatorBuilder: (_, __) =>
+                                const SizedBox(width: 8),
+                            itemBuilder: (context, index) {
+                              final inst = instances[index];
+                              final isSelected = selected?.userSavingsId ==
+                                  inst.userSavingsId;
+                              return GestureDetector(
+                                onTap: () =>
+                                    loadDetails(setDialogState, inst),
+                                child: AnimatedContainer(
+                                  duration: const Duration(milliseconds: 150),
+                                  alignment: Alignment.center,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 14,
+                                    vertical: 9,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    gradient: isSelected
+                                        ? const LinearGradient(
+                                            colors: [
+                                              Color(0xFF5A0015),
+                                              Color(0xFFE6003A),
+                                            ],
+                                          )
+                                        : null,
+                                    color: isSelected ? null : Colors.white,
+                                    borderRadius: BorderRadius.circular(20),
+                                    border: Border.all(
+                                      color: isSelected
+                                          ? Colors.transparent
+                                          : const Color(0xFFE8E2D5),
+                                    ),
+                                  ),
+                                  child: Text(
+                                    inst.displayName.isEmpty
+                                        ? 'Monthly Scheme'
+                                        : inst.displayName,
+                                    style: _poppins(
+                                      11.5,
+                                      FontWeight.w600,
+                                      isSelected
+                                          ? Colors.white
+                                          : const Color(0xFF555555),
+                                    ),
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+
+                      const SizedBox(height: 14),
+
+                      // ── Selected instance details (payment rows) ──
+                      if (detailsLoading)
+                        const Padding(
+                          padding: EdgeInsets.symmetric(vertical: 24),
+                          child: Center(child: CircularProgressIndicator()),
+                        )
+                      else if (detailsError.isNotEmpty)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 16),
+                          child: Center(
+                            child: Text(
+                              'Failed to load details',
+                              style: _poppins(
+                                12,
+                                FontWeight.w500,
+                                const Color(0xFFC62828),
+                              ),
+                            ),
+                          ),
+                        )
+                      else if (details != null)
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(maxHeight: 260),
+                          child: details!.rows.isEmpty
+                              ? Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 20,
+                                  ),
+                                  child: Center(
+                                    child: Text(
+                                      'No payments yet',
+                                      style: _poppins(
+                                        12,
+                                        FontWeight.w500,
+                                        const Color(0xFF8A7A5C),
+                                      ),
+                                    ),
+                                  ),
+                                )
+                              : ListView.separated(
+                                  shrinkWrap: true,
+                                  itemCount: details!.rows.length,
+                                  separatorBuilder: (_, __) =>
+                                      const SizedBox(height: 8),
+                                  itemBuilder: (context, index) {
+                                    final r = details!.rows[index];
+                                    final isPaid =
+                                        r.status.toLowerCase() == 'paid';
+                                    final isMissed =
+                                        r.status.toLowerCase() == 'missed';
+                                    final statusColor = isPaid
+                                        ? const Color(0xFF13A64A)
+                                        : isMissed
+                                            ? const Color(0xFFC62828)
+                                            : const Color(0xFFB8860B);
+                                    return Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 12,
+                                        vertical: 10,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: Colors.white,
+                                        borderRadius: BorderRadius.circular(12),
+                                        border: Border.all(
+                                          color: const Color(0xFFE8E2D5),
+                                        ),
+                                      ),
+                                      child: Row(
+                                        children: [
+                                          Icon(
+                                            isPaid
+                                                ? Icons.check_circle_rounded
+                                                : isMissed
+                                                    ? Icons.cancel_rounded
+                                                    : Icons.schedule_rounded,
+                                            size: 20,
+                                            color: statusColor,
+                                          ),
+                                          const SizedBox(width: 10),
+                                          Expanded(
+                                            child: Column(
+                                              crossAxisAlignment:
+                                                  CrossAxisAlignment.start,
+                                              children: [
+                                                Text(
+                                                  r.month.isEmpty
+                                                      ? '-'
+                                                      : r.month,
+                                                  style: _poppins(
+                                                    13,
+                                                    FontWeight.w600,
+                                                    const Color(0xFF2B1A0A),
+                                                  ),
+                                                ),
+                                                const SizedBox(height: 2),
+                                                Text(
+                                                  '${r.message.isEmpty ? r.status : r.message}'
+                                                  '${r.date.isEmpty || r.date == '-' ? '' : ' • ${r.date}'}',
+                                                  style: _poppins(
+                                                    10.5,
+                                                    FontWeight.w500,
+                                                    const Color(0xFF8A7A5C),
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                          Text(
+                                            r.amount > 0
+                                                ? '₹${r.amount}'
+                                                : '-',
+                                            style: _poppins(
+                                              13,
+                                              FontWeight.w700,
+                                              const Color(0xFF2B1A0A),
+                                            ),
+                                          ),
+                                          const SizedBox(width: 8),
+                                          Text(
+                                            r.status,
+                                            style: _poppins(
+                                              10,
+                                              FontWeight.w600,
+                                              statusColor,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    );
+                                  },
+                                ),
+                        ),
+
+                    ],
+                  ),
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
   /// One scheme card. [lightCard] = light card with dark text and a coloured
   /// button; otherwise dark card with white text and a white button.
   /// [accent] is the text/border colour used on the buttons.
   /// [isClosed] = the joined scheme is no longer active: the badge shows
   /// CLOSED (red) instead of JOINED (green) and the button is blocked.
+  /// [extraContent] = widget shown right under the header (top scroll list).
+  /// [showMonthlySchemeButton] = extra outlined button above PAY / KNOW MORE.
   Widget _schemeTypeCard({
     required String title,
     required String description,
@@ -1864,6 +3068,10 @@ class _HomeScreenState extends State<HomeScreen> {
     required bool isJoined,
     bool isClosed = false, // true -> savings status is not "active"
     bool disabled = false, // true -> already paid for this day / month / closed
+    bool showMonthlySchemeButton = false,
+    VoidCallback? onMonthlyScheme,
+    String monthlySchemeButtonText = 'Monthly Scheme 2',
+    Widget? extraContent,
     required IconData icon,
     required String illustration,
     required List<Color> gradient,
@@ -1872,6 +3080,7 @@ class _HomeScreenState extends State<HomeScreen> {
     required List<Color> buttonGradient,
     required VoidCallback onTap,
     required VoidCallback onKnowMore,
+    VoidCallback? onIconTap,
   }) {
     final titleColor = lightCard ? const Color(0xFF2B1A0A) : Colors.white;
     final textColor = lightCard ? const Color(0xFF5A4630) : Colors.white;
@@ -1967,20 +3176,23 @@ class _HomeScreenState extends State<HomeScreen> {
                   Row(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Container(
-                        width: 52,
-                        height: 52,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: lightCard
-                              ? const Color(0xFFE9B64B)
-                              : const Color(0xFFE9A23B),
-                          border: Border.all(
-                            color: Colors.white.withValues(alpha: 0.6),
-                            width: 2,
+                      GestureDetector(
+                        onTap: onIconTap,
+                        child: Container(
+                          width: 52,
+                          height: 52,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: lightCard
+                                ? const Color(0xFFE9B64B)
+                                : const Color(0xFFE9A23B),
+                            border: Border.all(
+                              color: Colors.white.withValues(alpha: 0.6),
+                              width: 2,
+                            ),
                           ),
+                          child: Icon(icon, color: Colors.white, size: 26),
                         ),
-                        child: Icon(icon, color: Colors.white, size: 26),
                       ),
                       const SizedBox(width: 12),
                       Expanded(
@@ -2008,6 +3220,13 @@ class _HomeScreenState extends State<HomeScreen> {
                       ),
                     ],
                   ),
+
+                  // ── Top scroll list (Monthly Scheme / 1 / 2 / 3 ...) ──
+                  if (extraContent != null) ...[
+                    const SizedBox(height: 12),
+                    extraContent,
+                  ],
+
                   const SizedBox(height: 10),
 
                   for (final p in points)
@@ -2031,6 +3250,38 @@ class _HomeScreenState extends State<HomeScreen> {
                       ),
                     ),
 
+                  // ── Monthly Scheme button (opens the monthly form) ──
+                  if (showMonthlySchemeButton) ...[
+                    const SizedBox(height: 10),
+                    SizedBox(
+                      width: double.infinity,
+                      height: 42,
+                      child: GestureDetector(
+                        onTap: onMonthlyScheme,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 14),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(30),
+                            border: Border.all(
+                              color: const Color.fromARGB(179, 7, 7, 7),
+                              width: 1.2,
+                            ),
+                          ),
+                          alignment: Alignment.center,
+                          child: Text(
+                            monthlySchemeButtonText,
+                            overflow: TextOverflow.ellipsis,
+                            style: _poppins(
+                              12,
+                              FontWeight.w700,
+                              Colors.black87,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+
                   const SizedBox(height: 10),
 
                   // ── START / PAY + KNOW MORE ──
@@ -2044,8 +3295,9 @@ class _HomeScreenState extends State<HomeScreen> {
                             opacity: disabled ? 0.6 : 1,
                             child: Container(
                               height: 42,
-                              padding:
-                                  const EdgeInsets.symmetric(horizontal: 14),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                              ),
                               decoration: BoxDecoration(
                                 borderRadius: BorderRadius.circular(30),
                                 gradient: lightCard
@@ -2096,7 +3348,9 @@ class _HomeScreenState extends State<HomeScreen> {
                             decoration: BoxDecoration(
                               borderRadius: BorderRadius.circular(30),
                               border: Border.all(
-                                color: lightCard ? accent : Colors.white70,
+                                color: lightCard
+                                    ? accent
+                                    : const Color.fromARGB(179, 7, 7, 7),
                                 width: 1.2,
                               ),
                             ),
@@ -2480,6 +3734,16 @@ class _BannerPopupState extends State<_BannerPopup> {
     stream.addListener(listener);
     _aspectStream = stream;
     _aspectListener = listener;
+  }
+
+  @override
+  void deactivate() {
+    // Element is being removed (dialog dismissed) but dispose() has
+    // not run yet — stop the auto-scroll timer immediately, otherwise
+    // animateToPage hits a deactivated element ("Looking up a
+    // deactivated widget's ancestor is unsafe").
+    _timer?.cancel();
+    super.deactivate();
   }
 
   @override

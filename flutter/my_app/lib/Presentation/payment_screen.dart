@@ -22,6 +22,9 @@ class DidigoldScreen extends StatefulWidget {
     required this.name,
     this.maturityDate,
     this.purity,
+    this.initialAmount,
+    this.schemeInstance,
+    this.savingsId,
   });
 
   final bool isSilverScheme;
@@ -32,6 +35,19 @@ class DidigoldScreen extends StatefulWidget {
   /// Optional: "18k" / "22k" / "24k". If it is not passed, the purity is read
   /// from the scheme (found by [schemeId]) and falls back to 22k.
   final String? purity;
+
+  /// Optional: pre-fill the amount (e.g. from the monthly scheme form).
+  /// Values below the scheme minimum are ignored.
+  final int? initialAmount;
+
+  /// Optional: which enrollment of the scheme this payment is for
+  /// (1 = first, 2 = "Monthly Scheme 2", ...). Sent to the backend so a
+  /// repeat monthly payment is stored as its own record.
+  final int? schemeInstance;
+
+  /// UserSavings _id — set when paying an EXISTING monthly instance
+  /// again (next month's installment). Null = new "Monthly Scheme N".
+  final String? savingsId;
 
   @override
   State<DidigoldScreen> createState() => _DidigoldScreenState();
@@ -132,9 +148,11 @@ class _DidigoldScreenState extends State<DidigoldScreen> {
         : _karatFromPurity(widget.purity ?? _purityOf(scheme));
     final min = _minOf(scheme);
     _minDailyDeposit = min;
-    _amount = min;
-    _controller.text =
-        _isAmountMode ? _amount.toString() : _weight.toStringAsFixed(3);
+    final initial = widget.initialAmount;
+    _amount = (initial != null && initial >= min) ? initial : min;
+    _controller.text = _isAmountMode
+        ? _amount.toString()
+        : _weight.toStringAsFixed(3);
   }
 
   @override
@@ -150,14 +168,8 @@ class _DidigoldScreenState extends State<DidigoldScreen> {
   }
 
   Future<void> _loadInitialData() async {
-    final goldProvider = Provider.of<GoldPriceProvider>(
-      context,
-      listen: false,
-    );
-    final schemeProvider = Provider.of<SchemeProvider>(
-      context,
-      listen: false,
-    );
+    final goldProvider = Provider.of<GoldPriceProvider>(context, listen: false);
+    final schemeProvider = Provider.of<SchemeProvider>(context, listen: false);
 
     try {
       await goldProvider.fetchGoldPrice();
@@ -178,10 +190,11 @@ class _DidigoldScreenState extends State<DidigoldScreen> {
 
     setState(() {
       _minDailyDeposit = minDeposit;
-      _amount = minDeposit;
-      _weight = rate > 0 ? minDeposit / rate : 0;
-      _controller.text =
-          _isAmountMode ? _amount.toString() : _weight.toStringAsFixed(3);
+      if (_amount < minDeposit) _amount = minDeposit;
+      _weight = rate > 0 ? _amount / rate : 0;
+      _controller.text = _isAmountMode
+          ? _amount.toString()
+          : _weight.toStringAsFixed(3);
     });
   }
 
@@ -633,9 +646,7 @@ class _DidigoldScreenState extends State<DidigoldScreen> {
                                       },
                                       onEditingComplete: _enforceMinimum,
                                       onTapOutside: (_) {
-                                        if (FocusScope.of(
-                                          context,
-                                        ).hasFocus) {
+                                        if (FocusScope.of(context).hasFocus) {
                                           _enforceMinimum();
                                         }
                                       },
@@ -932,7 +943,7 @@ class _DidigoldScreenState extends State<DidigoldScreen> {
                                     const SizedBox(width: 6),
                                     Expanded(
                                       child: Text(
-                                        '*Gold Rates Are Subject To Market Fluctuations.\nBonus Percentage May Vary Based On Scheme\nDuration And Market Conditions.\n*3% GST will be deducted from the weight.',
+                                        'Gold Rates Are Subject To Market Fluctuations.\nBonus Percentage May Vary Based On Scheme\nDuration And Market Conditions.\n3% GST will be deducted from the weight.',
                                         style: p(
                                           9,
                                           FontWeight.w400,
@@ -1160,14 +1171,39 @@ class _DidigoldScreenState extends State<DidigoldScreen> {
 
     setState(() => _isProcessing = true);
 
-    final paymentProvider = context.read<PaymentProvider>();
+    final scheme = _findSchemeById(context.read<SchemeProvider>());
+    final type = (scheme?.schemaType ?? '').toLowerCase();
+    final isMonthly = type == 'monthly' ||
+        (type.isEmpty && widget.name.toLowerCase().contains('monthly'));
 
-    // ✅ Call backend /deposit/create — this creates Razorpay order + deposit record
-    final orderData = await paymentProvider.createPayment(
-      amount: finalAmount.toString(),
-      paymentMethod: "upi",
-      schemeId: widget.schemeId,
-    );
+    final paymentProvider = context.read<PaymentProvider>();
+    Map<String, dynamic>? orderData;
+
+    // Monthly schemes use their dedicated endpoints:
+    //  - no savingsId -> POST /monthly/join  (NEW "Monthly Scheme N")
+    //  - savingsId    -> POST /monthly/pay   (existing instance)
+    // Daily / Anytime -> POST /deposit/create as usual.
+    if (isMonthly && widget.schemeId.isNotEmpty) {
+      if (widget.savingsId != null && widget.savingsId!.isNotEmpty) {
+        orderData = await paymentProvider.payMonthlyScheme(
+          userSavingsId: widget.savingsId!,
+          amount: finalAmount.toString(),
+        );
+      } else {
+        orderData = await paymentProvider.joinMonthlyScheme(
+          schemeId: widget.schemeId,
+          amount: finalAmount.toString(),
+        );
+      }
+    } else {
+      orderData = await paymentProvider.createPayment(
+        amount: finalAmount.toString(),
+        paymentMethod: "upi",
+        schemeId: widget.schemeId,
+        schemeInstance: widget.schemeInstance,
+        savingsId: widget.savingsId,
+      );
+    }
 
     setState(() => _isProcessing = false);
 
@@ -1204,7 +1240,34 @@ class _DidigoldScreenState extends State<DidigoldScreen> {
   }
 
   // ✅ STEP 3: Razorpay returns all 3 values — verify with backend
-  void _handlePaymentSuccess(PaymentSuccessResponse response) {
+  // so the deposit is marked success even if the webhook is delayed/missed.
+  Future<void> _handlePaymentSuccess(PaymentSuccessResponse response) async {
+    final orderId = response.orderId ?? '';
+    final paymentId = response.paymentId ?? '';
+    final signature = response.signature ?? '';
+
+    if (orderId.isNotEmpty && paymentId.isNotEmpty) {
+      final paymentProvider = context.read<PaymentProvider>();
+
+      var status = await paymentProvider.verifyDepositPayment(
+        orderId: orderId,
+        paymentId: paymentId,
+        signature: signature,
+      );
+
+      // 202 = authorized but not captured yet -> wait and retry once
+      if (status == 202) {
+        await Future.delayed(const Duration(seconds: 3));
+        if (!mounted) return;
+        status = await paymentProvider.verifyDepositPayment(
+          orderId: orderId,
+          paymentId: paymentId,
+          signature: signature,
+        );
+      }
+    }
+
+    if (!mounted) return;
     _showMessage("Payment Successful...");
 
     Navigator.push(

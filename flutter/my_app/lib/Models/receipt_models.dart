@@ -18,6 +18,16 @@ class ReceiptModel {
   final String? assetType;
   final String? schemeCode;
 
+  // Real receipts payload extras.
+  final int? txnNo;
+  final num? discountPercentage;
+  final num? discountAmount;
+  final num? gstAmount;
+  final String? paymentMethod;
+  final String? paymentStatus;
+  final String? schemeDisplayName;
+  final int? instanceNo;
+
 
   ReceiptModel({
     required this.id,
@@ -33,6 +43,14 @@ class ReceiptModel {
     this.schemeType,
     this.assetType,
     this.schemeCode,
+    this.txnNo,
+    this.discountPercentage,
+    this.discountAmount,
+    this.gstAmount,
+    this.paymentMethod,
+    this.paymentStatus,
+    this.schemeDisplayName,
+    this.instanceNo,
   });
 
   static double _toDouble(dynamic value) {
@@ -66,6 +84,20 @@ class ReceiptModel {
       assetType: scheme['assetType']?.toString(),
       schemeCode: scheme['schemeId']?.toString(),
       goldRate: json['goldRate']?.toString(),
+      txnNo: json['txnNo'] is num ? (json['txnNo'] as num).toInt() : null,
+      discountPercentage: json['discountPercentage'] is num
+          ? json['discountPercentage'] as num
+          : null,
+      discountAmount: json['discountAmount'] is num
+          ? json['discountAmount'] as num
+          : null,
+      gstAmount: json['gstAmount'] is num ? json['gstAmount'] as num : null,
+      paymentMethod: json['paymentMethod']?.toString(),
+      paymentStatus: json['paymentStatus']?.toString(),
+      schemeDisplayName: json['schemeDisplayName']?.toString(),
+      instanceNo: json['instanceNo'] is num
+          ? (json['instanceNo'] as num).toInt()
+          : null,
     );
   }
 }

@@ -4,8 +4,11 @@ import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
+import 'package:my_app/Api/cashback_api.dart';
 import 'package:my_app/Models/users_model.dart';
+import 'package:my_app/Presentation/kyc_screen.dart';
 import 'package:my_app/Providers/user_provider.dart';
+import 'package:my_app/Utils/local_storage.dart';
 import 'package:provider/provider.dart';
 
 class ProfileDetailsScreen extends StatefulWidget {
@@ -27,6 +30,9 @@ class _ProfileDetailsScreenState extends State<ProfileDetailsScreen> {
   bool isUserDataSet = false;
   bool isAddressDataSet = false;
 
+  // Welcome bonus from GET /api/v1/cashback/welcome-bonus.
+  WelcomeBonus? _welcomeBonus;
+
   final nameController = TextEditingController();
   final mobileController = TextEditingController();
   final emailController = TextEditingController();
@@ -46,10 +52,38 @@ class _ProfileDetailsScreenState extends State<ProfileDetailsScreen> {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       Provider.of<UserProvider>(context, listen: false).fetchUser();
+      _loadWelcomeBonus();
     });
     
     // Add listener for pincode field
     pincodeController.addListener(_onPincodeChanged);
+  }
+
+  /// Welcome bonus: show the locally cached value instantly, then refresh
+  /// from GET /api/v1/cashback/welcome-bonus and re-cache it.
+  Future<void> _loadWelcomeBonus() async {
+    // 1) Cached copy -> card appears immediately.
+    try {
+      final cached = await LocalStorage.getWelcomeBonus();
+      if (cached != null && mounted) {
+        setState(
+          () => _welcomeBonus = WelcomeBonus(
+            show: cached.$1,
+            amount: cached.$2,
+          ),
+        );
+      }
+    } catch (_) {}
+
+    // 2) Fresh copy from the API -> update cache + UI.
+    try {
+      final bonus = await CashbackApi.fetchWelcomeBonus();
+      debugPrint("Welcome bonus: show=${bonus.show} amount=${bonus.amount}");
+      await LocalStorage.saveWelcomeBonus(bonus.show, bonus.amount);
+      if (mounted) setState(() => _welcomeBonus = bonus);
+    } catch (e) {
+      debugPrint("Welcome bonus fetch failed: $e");
+    }
   }
 
   void _onPincodeChanged() {
@@ -404,7 +438,18 @@ class _ProfileDetailsScreenState extends State<ProfileDetailsScreen> {
               padding: const EdgeInsets.all(20),
               child: Column(
                 children: [
+                  // Rewards first — welcome bonus from
+                  // /api/v1/cashback/welcome-bonus.
+                  if (_welcomeBonus != null) ...[
+                    _rewardsCard(),
+                    const SizedBox(height: 20),
+                  ],
                   _basicDetailsCard(user, userProvider),
+                  // KYC only appears while the profile has no mobile number.
+                  if (user.mobile.trim().isEmpty) ...[
+                    const SizedBox(height: 20),
+                    _kycCard(),
+                  ],
                   const SizedBox(height: 20),
                   _addressCard(userProvider),
                   const SizedBox(height: 20),
@@ -414,6 +459,83 @@ class _ProfileDetailsScreenState extends State<ProfileDetailsScreen> {
             ),
           );
         },
+      ),
+    );
+  }
+
+  /// Rewards card — shows the welcome bonus amount returned by
+  /// GET /api/v1/cashback/welcome-bonus.
+  Widget _rewardsCard() {
+    final bonus = _welcomeBonus!;
+    // API may return 0 for an already-claimed bonus — still show ₹500.
+    final value = bonus.amount > 0 ? bonus.amount : 500;
+    final amount = value == value.truncate()
+        ? value.toStringAsFixed(0)
+        : value.toStringAsFixed(2);
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: const Color(0xFFE8E8E8)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 34, height: 34,
+                decoration: const BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: Color(0xFFD4AF37),
+                ),
+                child: const Icon(
+                  Icons.card_giftcard,
+                  size: 18,
+                  color: Colors.white,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Rewards',
+                    style: _poppins(12, FontWeight.w400, const Color(0xFF717171)),
+                  ),
+                  Text(
+                    'Cashback & Bonuses',
+                    style: _poppins(15, FontWeight.w700, const Color(0xFF121212)),
+                  ),
+                ],
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          Row(
+            children: [
+              const Icon(
+                Icons.celebration_rounded,
+                size: 20,
+                color: Color(0xFFC6003A),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  'Welcome Bonus',
+                  style: _poppins(13, FontWeight.w500, const Color(0xFF2D2D2D)),
+                ),
+              ),
+              Text(
+                '₹$amount',
+                style: _poppins(15, FontWeight.w700, const Color(0xFF00A651)),
+              ),
+            ],
+          ),
+        ],
       ),
     );
   }
@@ -610,6 +732,56 @@ class _ProfileDetailsScreenState extends State<ProfileDetailsScreen> {
                 style: _poppins(10, FontWeight.w400, const Color(0xFF7A879B)),
               ),
             ),
+        ],
+      ),
+    );
+  }
+
+  /// KYC entry — only shown when the profile has no mobile number.
+  /// Opens the KYC screen so the user can add it.
+  Widget _kycCard() {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+      decoration: BoxDecoration(
+        color: const Color(0xFFFFF4F7),
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: const Color(0xFFF3C1D3)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 34, height: 34,
+                decoration: const BoxDecoration(shape: BoxShape.circle, color: Color(0xFFC6003A)),
+                child: const Icon(Icons.verified_user_rounded, size: 18, color: Colors.white),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('Verification Required', style: _poppins(12, FontWeight.w400, const Color(0xFF717171))),
+                    Text('Complete KYC', style: _poppins(15, FontWeight.w700, const Color(0xFF121212))),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Text('Add your mobile number to complete KYC',
+              style: _poppins(11, FontWeight.w400, const Color(0xFF7A879B))),
+          const SizedBox(height: 10),
+          Align(
+            alignment: Alignment.centerRight,
+            child: _miniButton('Verify Now', onTap: () {
+              Navigator.of(context).push(
+                MaterialPageRoute(builder: (_) => const KYCScreen()),
+              );
+            }),
+          ),
         ],
       ),
     );

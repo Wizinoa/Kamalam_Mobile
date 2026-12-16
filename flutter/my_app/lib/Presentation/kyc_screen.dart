@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:http/http.dart' as http;
+import 'package:my_app/Presentation/home_screen.dart';
 import 'package:my_app/Presentation/payment_screen.dart';
 import 'package:my_app/Providers/user_provider.dart';
 import 'package:provider/provider.dart';
@@ -10,12 +11,14 @@ class KYCScreen extends StatefulWidget {
   const KYCScreen({
     super.key,
     this.isSilverScheme = false,
-    required this.schemeId,
-    required this.name,
+    this.schemeId = '',
+    this.name = '',
     this.maturityDate,
   });
 
   final bool isSilverScheme;
+  // Empty when KYC is opened standalone (home popup / profile) — there is
+  // no scheme payment to continue to, so Confirm just pops back.
   final String schemeId;
   final String name;
   final DateTime? maturityDate;
@@ -36,6 +39,8 @@ class _KYCScreenState extends State<KYCScreen> {
 
   bool isEditingAddress = false;
   bool isEditingBasicDetails = false;
+  bool _isConfirming = false;
+  bool _isSavingDetails = false;
 
   // Address controllers
   final door = TextEditingController();
@@ -54,9 +59,6 @@ class _KYCScreenState extends State<KYCScreen> {
   final nomineeMobile = TextEditingController(text: "+91 98765 12345");
   final nomineeEmail = TextEditingController(text: "priya.sharma@email.com");
 
-  final pan = TextEditingController();
-  final aadhaar = TextEditingController();
-
   @override
   void initState() {
     super.initState();
@@ -68,8 +70,12 @@ class _KYCScreenState extends State<KYCScreen> {
         final user = userProvider.user;
         if (user != null) {
           setAddressFromUser(user);
-          setKycFromUser(user);
           setBasicDetailsFromUser(user);
+          // KYC is mobile verification — open the editor when the
+          // profile has no phone number so it can be entered directly.
+          if ((user.mobile).trim().isEmpty) {
+            isEditingBasicDetails = true;
+          }
         }
       });
     });
@@ -90,6 +96,7 @@ class _KYCScreenState extends State<KYCScreen> {
         final data = jsonDecode(response.body);
         if (data[0]["Status"] == "Success") {
           final postOffice = data[0]["PostOffice"][0];
+          if (!mounted) return;
           setState(() {
             city.text = postOffice["District"] ?? "";
             state.text = postOffice["State"] ?? "";
@@ -125,15 +132,10 @@ class _KYCScreenState extends State<KYCScreen> {
     });
   }
 
-  void setKycFromUser(user) {
-    if (user == null) return;
-    setState(() {
-      pan.text = user.panNumber ?? '';
-      aadhaar.text = user.aadharNumber ?? '';
-    });
-  }
-
   Future<void> saveAddress(UserProvider userProvider) async {
+    if (_isSavingDetails) return;
+    setState(() => _isSavingDetails = true);
+
     final user = userProvider.user;
     final success = await userProvider.updateUser(
       fullName: user?.fullName ?? '',
@@ -149,6 +151,9 @@ class _KYCScreenState extends State<KYCScreen> {
         "country": "India",
       },
     );
+
+    if (!mounted) return;
+    setState(() => _isSavingDetails = false);
 
     if (success) {
       ScaffoldMessenger.of(
@@ -188,6 +193,9 @@ class _KYCScreenState extends State<KYCScreen> {
       return;
     }
 
+    if (_isSavingDetails) return;
+    setState(() => _isSavingDetails = true);
+
     final user = userProvider.user;
     final success = await userProvider.updateUser(
       fullName: fullName,
@@ -197,6 +205,9 @@ class _KYCScreenState extends State<KYCScreen> {
       panNumber: user?.panNumber,
       aadharNumber: user?.aadharNumber,
     );
+
+    if (!mounted) return;
+    setState(() => _isSavingDetails = false);
 
     if (success) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -210,44 +221,6 @@ class _KYCScreenState extends State<KYCScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text("Failed to update basic details"),
-          backgroundColor: Colors.red,
-        ),
-      );
-    }
-  }
-
-  Future<void> saveKyc(UserProvider userProvider) async {
-    final panText = pan.text.trim();
-    final aadhaarText = aadhaar.text.trim();
-
-    if (panText.isEmpty || aadhaarText.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text("Please enter PAN and Aadhaar")),
-      );
-      return;
-    }
-
-    final user = userProvider.user;
-    final success = await userProvider.updateUser(
-      fullName: user?.fullName ?? '',
-      email: user?.email ?? '',
-      mobile: user?.mobile ?? '',
-      address: user?.address,
-      panNumber: panText,
-      aadharNumber: aadhaarText,
-    );
-
-    if (success) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text("KYC details saved"),
-          backgroundColor: Colors.green,
-        ),
-      );
-    } else {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text("Failed to save KYC"),
           backgroundColor: Colors.red,
         ),
       );
@@ -268,8 +241,6 @@ class _KYCScreenState extends State<KYCScreen> {
     nomineeName.dispose();
     nomineeMobile.dispose();
     nomineeEmail.dispose();
-    pan.dispose();
-    aadhaar.dispose();
     super.dispose();
   }
 
@@ -320,7 +291,7 @@ class _KYCScreenState extends State<KYCScreen> {
                     ),
                     const SizedBox(width: 12),
                     const Text(
-                      "Document Verification",
+                      "KYC Verification",
                       style: TextStyle(
                         color: Colors.white,
                         fontSize: 18,
@@ -366,21 +337,34 @@ class _KYCScreenState extends State<KYCScreen> {
                                   ),
                                 ),
                                 GestureDetector(
-                                  onTap: () async {
-                                    if (isEditingBasicDetails) {
-                                      await saveBasicDetails(userProvider);
-                                    } else {
-                                      setState(
-                                        () => isEditingBasicDetails = true,
-                                      );
-                                    }
-                                  },
-                                  child: Icon(
-                                    isEditingBasicDetails
-                                        ? Icons.check
-                                        : Icons.edit,
-                                    size: 18,
-                                  ),
+                                  onTap: _isSavingDetails
+                                      ? null
+                                      : () async {
+                                          if (isEditingBasicDetails) {
+                                            await saveBasicDetails(
+                                                userProvider);
+                                          } else {
+                                            setState(
+                                              () =>
+                                                  isEditingBasicDetails =
+                                                      true,
+                                            );
+                                          }
+                                        },
+                                  child: _isSavingDetails
+                                      ? const SizedBox(
+                                          height: 16,
+                                          width: 16,
+                                          child: CircularProgressIndicator(
+                                            strokeWidth: 2,
+                                          ),
+                                        )
+                                      : Icon(
+                                          isEditingBasicDetails
+                                              ? Icons.check
+                                              : Icons.edit,
+                                          size: 18,
+                                        ),
                                 ),
                               ],
                             ),
@@ -534,17 +518,31 @@ class _KYCScreenState extends State<KYCScreen> {
                                   ),
                                 ),
                                 GestureDetector(
-                                  onTap: () async {
-                                    if (isEditingAddress) {
-                                      await saveAddress(userProvider);
-                                    } else {
-                                      setState(() => isEditingAddress = true);
-                                    }
-                                  },
-                                  child: Icon(
-                                    isEditingAddress ? Icons.check : Icons.edit,
-                                    size: 18,
-                                  ),
+                                  onTap: _isSavingDetails
+                                      ? null
+                                      : () async {
+                                          if (isEditingAddress) {
+                                            await saveAddress(userProvider);
+                                          } else {
+                                            setState(
+                                                () => isEditingAddress =
+                                                    true);
+                                          }
+                                        },
+                                  child: _isSavingDetails
+                                      ? const SizedBox(
+                                          height: 16,
+                                          width: 16,
+                                          child: CircularProgressIndicator(
+                                            strokeWidth: 2,
+                                          ),
+                                        )
+                                      : Icon(
+                                          isEditingAddress
+                                              ? Icons.check
+                                              : Icons.edit,
+                                          size: 18,
+                                        ),
                                 ),
                               ],
                             ),
@@ -649,135 +647,13 @@ class _KYCScreenState extends State<KYCScreen> {
                         ),
                       ),
 
-                      const SizedBox(height: 14),
-
-                      // KYC PROOF SECTION
-                      Container(
-                        padding: const EdgeInsets.all(16),
-                        decoration: BoxDecoration(
-                          color: Colors.white,
-                          borderRadius: BorderRadius.circular(16),
-                        ),
-                        child: Column(
-                          children: [
-                            Row(
-                              children: const [
-                                CircleAvatar(
-                                  backgroundColor: Color(0xFFD4A93A),
-                                  child: Icon(Icons.badge, color: Colors.white),
-                                ),
-                                SizedBox(width: 10),
-                                Expanded(child: Text("KYC Proof")),
-                              ],
-                            ),
-                            const SizedBox(height: 14),
-                            Align(
-                              alignment: Alignment.centerLeft,
-                              child: const Text(
-                                "PAN Number",
-                                style: TextStyle(fontSize: 12),
-                              ),
-                            ),
-                            const SizedBox(height: 8),
-                            TextField(
-                              controller: pan,
-                              textCapitalization: TextCapitalization.characters,
-                              decoration: InputDecoration(
-                                hintText: "ABCD1234F",
-                                filled: true,
-                                fillColor: Colors.grey.shade100,
-                                border: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(10),
-                                  borderSide: BorderSide.none,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(height: 10),
-                            Align(
-                              alignment: Alignment.centerLeft,
-                              child: const Text(
-                                "AADHAAR Number",
-                                style: TextStyle(fontSize: 12),
-                              ),
-                            ),
-                            const SizedBox(height: 8),
-                            TextField(
-                              controller: aadhaar,
-                              keyboardType: TextInputType.number,
-                              decoration: InputDecoration(
-                                hintText: "**** **** 4567",
-                                filled: true,
-                                fillColor: Colors.grey.shade100,
-                                border: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(10),
-                                  borderSide: BorderSide.none,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(height: 14),
-                            Row(
-                              children: [
-                                Expanded(
-                                  child: OutlinedButton(
-                                    onPressed: () => setKycFromUser(user),
-                                    child: const Text("Cancel"),
-                                  ),
-                                ),
-                                const SizedBox(width: 10),
-                                Expanded(
-                                  child: GestureDetector(
-                                    onTap: () => saveKyc(userProvider),
-                                    child: Container(
-                                      height: 44,
-                                      decoration: BoxDecoration(
-                                        borderRadius: BorderRadius.circular(24),
-                                        gradient: const LinearGradient(
-                                          colors: [
-                                            Color(0xFF5A0015),
-                                            Color(0xFFE6003A),
-                                          ],
-                                        ),
-                                      ),
-                                      child: const Center(
-                                        child: Text(
-                                          "Save",
-                                          style: TextStyle(color: Colors.white),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ],
-                        ),
-                      ),
-
                       const SizedBox(height: 20),
 
                       // CONFIRM BUTTON
                       GestureDetector(
-                        onTap: () {
-                          if (pan.text.trim().isEmpty) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(
-                                content: Text("Please enter your PAN number"),
-                              ),
-                            );
-                            return;
-                          }
-
-                          if (aadhaar.text.trim().isEmpty) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(
-                                content: Text(
-                                  "Please enter your Aadhaar number",
-                                ),
-                              ),
-                            );
-                            return;
-                          }
-
+                        onTap: _isConfirming
+                            ? null
+                            : () async {
                           if (mobileController.text.trim().isEmpty) {
                             ScaffoldMessenger.of(context).showSnackBar(
                               const SnackBar(
@@ -799,16 +675,72 @@ class _KYCScreenState extends State<KYCScreen> {
                             );
                             return;
                           }
-                          
-                          Navigator.push(
-                            context,
-                            MaterialPageRoute(
-                              builder: (context) => DidigoldScreen(
-                                isSilverScheme: widget.isSilverScheme,
-                                schemeId: widget.schemeId,
-                                name: widget.name,
-                                maturityDate: widget.maturityDate,
+
+                          // Save basic details + address in ONE call.
+                          // Capture the messenger before the async gap —
+                          // this route's element may be deactivated once we
+                          // navigate away, so context lookups after the
+                          // await can crash.
+                          final messenger = ScaffoldMessenger.of(context);
+                          setState(() => _isConfirming = true);
+
+                          final success = await userProvider.updateUser(
+                            fullName: fullNameController.text.trim(),
+                            email: emailController.text.trim(),
+                            mobile: mobileController.text.trim(),
+                            address: {
+                              "door": door.text.trim(),
+                              "street": street.text.trim(),
+                              "area": area.text.trim(),
+                              "city": city.text.trim(),
+                              "state": state.text.trim(),
+                              "pincode": pin.text.trim(),
+                              "country": "India",
+                            },
+                          );
+
+                          if (!mounted) return;
+                          setState(() => _isConfirming = false);
+
+                          if (!success) {
+                            messenger.showSnackBar(
+                              const SnackBar(
+                                content: Text(
+                                  "Failed to save details. Please try again.",
+                                ),
+                                backgroundColor: Colors.red,
                               ),
+                            );
+                            return;
+                          }
+
+                          // Standalone KYC (home popup / profile) has no
+                          // scheme to pay for — go back to home.
+                          if (widget.schemeId.isEmpty) {
+                            Navigator.pushReplacement(
+                              context,
+                              MaterialPageRoute(
+                                builder: (_) => const HomeScreen(),
+                              ),
+                            );
+                          } else {
+                            Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                builder: (context) => DidigoldScreen(
+                                  isSilverScheme: widget.isSilverScheme,
+                                  schemeId: widget.schemeId,
+                                  name: widget.name,
+                                  maturityDate: widget.maturityDate,
+                                ),
+                              ),
+                            );
+                          }
+
+                          messenger.showSnackBar(
+                            const SnackBar(
+                              content: Text("Details saved successfully"),
+                              backgroundColor: Colors.green,
                             ),
                           );
                         },
@@ -821,14 +753,23 @@ class _KYCScreenState extends State<KYCScreen> {
                               colors: [Color(0xFF5A0015), Color(0xFFE6003A)],
                             ),
                           ),
-                          child: const Center(
-                            child: Text(
-                              "Confirm",
-                              style: TextStyle(
-                                color: Colors.white,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
+                          child: Center(
+                            child: _isConfirming
+                                ? const SizedBox(
+                                    height: 20,
+                                    width: 20,
+                                    child: CircularProgressIndicator(
+                                      color: Colors.white,
+                                      strokeWidth: 2,
+                                    ),
+                                  )
+                                : const Text(
+                                    "Confirm",
+                                    style: TextStyle(
+                                      color: Colors.white,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
                           ),
                         ),
                       ),

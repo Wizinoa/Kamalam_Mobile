@@ -3,15 +3,26 @@
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:intl/intl.dart';
+import 'package:my_app/Api/passbook_api.dart';
 import 'package:my_app/Models/passbook_models.dart';
+import 'package:my_app/Models/scheme_models.dart';
 import 'package:my_app/Presentation/home_screen.dart';
-import 'package:my_app/Providers/passbook_providers.dart';
+import 'package:my_app/Presentation/monthly_scheme_form_screen.dart';
+import 'package:my_app/Presentation/payment_screen.dart';
+import 'package:my_app/Providers/payment_provider.dart';
 import 'package:my_app/Providers/receipt_provider.dart';
 import 'package:my_app/Providers/reward_provider.dart';
+import 'package:my_app/Providers/scheme_provider.dart';
 import 'package:my_app/Utils/back_screen.dart';
 import 'package:my_app/Utils/bottom_navigation.dart';
 import 'package:provider/provider.dart';
 
+/// Scheme Passbook backed by the hierarchical savings passbook API:
+///   GET /savings/passbook                        -> types
+///   GET /savings/passbook?schemeType=...         -> schemes
+///   GET /savings/passbook?schemeType=...&schemeId=... -> instances
+/// Transactions come from /savings/{id}/receipts, rewards from
+/// /savings/{id}/rewards for the selected instance.
 class PassbookScreen extends StatefulWidget {
   const PassbookScreen({super.key});
 
@@ -21,9 +32,20 @@ class PassbookScreen extends StatefulWidget {
 
 class _PassbookScreenState extends State<PassbookScreen> {
   bool _showRewards = false;
-
-  // The three passbook tabs are filtered using the API's schemeType field.
+  // ── Level 1: scheme type tabs (Daily / Monthly / Anytime) ──
   String _selectedSchemeType = 'daily';
+  List<PassbookModels> _typeRows = [];
+  bool _typesLoading = true;
+
+  // ── Level 2: scheme products of the selected type (buttons) ──
+  List<PassbookModels> _schemes = [];
+  bool _schemesLoading = false;
+  int _schemeCardPage = 0;
+
+  // ── Level 3: instances (enrollments) of the selected scheme ──
+  List<PassbookModels> _instances = [];
+  bool _instancesLoading = false;
+  int _instanceIndex = 0;
 
   // ---------------------------------------------------------------------------
   // TRANSACTION TABLE COLUMN WIDTHS
@@ -42,282 +64,301 @@ class _PassbookScreenState extends State<PassbookScreen> {
   static const double _rowSidePadding = 10;
   static const double _rowBorderWidth = 1;
 
-  List<PassbookModels> _schemesForSelectedTab(
-    List<PassbookModels> allSchemes,
-  ) {
-    return allSchemes
-        .where((scheme) =>
-            scheme.schemeType.toLowerCase() == _selectedSchemeType)
-        .toList();
-  }
-
-  void _selectSchemeTab(String schemeType) {
-    if (_selectedSchemeType == schemeType) return;
-
-    setState(() {
-      _selectedSchemeType = schemeType;
-      _schemeCardPage = 0;
-      _showRewards = false;
-    });
-
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_schemeCardController.hasClients) {
-        _schemeCardController.jumpToPage(0);
-      }
-
-      final provider = Provider.of<PassbookProviders>(
-        context,
-        listen: false,
-      );
-      final filtered = _schemesForSelectedTab(provider.schemes);
-
-      Provider.of<ReceiptsProvider>(context, listen: false).clear();
-      Provider.of<RewardProvider>(context, listen: false).clear();
-
-      if (filtered.isNotEmpty) {
-        _fetchSchemeHistory(filtered.first.savingsId);
-      }
-    });
-  }
-
-  Future<void> _fetchSchemeHistory(String savingsId) async {
-    await Future.wait([
-      Provider.of<ReceiptsProvider>(
-        context,
-        listen: false,
-      ).fetchReceipts(savingsId),
-      Provider.of<RewardProvider>(
-        context,
-        listen: false,
-      ).fetchRewards(savingsId),
-    ]);
-  }
-
-  // Carousel controller for scheme cards
-  final PageController _schemeCardController = PageController();
-  int _schemeCardPage = 0;
+  // ============================================================
+  // DATA LOADING  (types -> schemes -> instances -> receipts/rewards)
+  // ============================================================
 
   @override
   void initState() {
     super.initState();
 
     Future.microtask(() async {
-      final passbookProvider = Provider.of<PassbookProviders>(
-        context,
-        listen: false,
-      );
-
-      await passbookProvider.fetchSavingsDetails();
-
-      if (passbookProvider.schemes.isNotEmpty) {
-        final dailySchemes = passbookProvider.schemes
-            .where((scheme) => scheme.schemeType.toLowerCase() == 'daily')
-            .toList();
-
-        // Load the first Daily scheme initially; fall back to the first
-        // available scheme if the API has no Daily records.
-        final firstScheme = dailySchemes.isNotEmpty
-            ? dailySchemes.first
-            : passbookProvider.schemes.first;
-
-        if (mounted && dailySchemes.isEmpty) {
-          setState(() => _selectedSchemeType = firstScheme.schemeType);
-        }
-
-        await _fetchSchemeHistory(firstScheme.savingsId);
-      } else {
-        // No schemes — clear stale data so UI shows empty state
-        Provider.of<ReceiptsProvider>(context, listen: false).clear();
-        Provider.of<RewardProvider>(context, listen: false).clear();
+      // Needed to resolve the scheme for the monthly Pay button.
+      final schemeProvider = context.read<SchemeProvider>();
+      if (schemeProvider.schemes.isEmpty) {
+        await schemeProvider.fetchSchemes();
       }
+      if (!mounted) return;
+
+      // Safety net: ask backend to sync any captured-but-pending deposits
+      // (covers missed webhooks / app closed mid-payment), then reload.
+      await context.read<PaymentProvider>().syncPendingPayments();
+      if (!mounted) return;
+
+      await _loadTypes();
     });
   }
+
+  /// Level "types": schemeType totals. Picks the first tab that has data
+  /// (Daily -> Monthly -> Anytime), then loads its schemes.
+  Future<void> _loadTypes() async {
+    setState(() => _typesLoading = true);
+
+    final res = await PassbookApi.fetchPassbook();
+    if (!mounted) return;
+
+    setState(() {
+      _typesLoading = false;
+      _typeRows = res?.level == 'types' ? res!.data : const [];
+    });
+
+    const order = ['daily', 'monthly', 'anytime'];
+    for (final type in order) {
+      final row = _typeRows
+          .where((t) => t.schemeType.toLowerCase() == type)
+          .firstOrNull;
+      if ((row?.schemeCount ?? 0) > 0) {
+        _selectedSchemeType = type;
+        break;
+      }
+    }
+
+    await _loadSchemes();
+  }
+
+  /// Level "schemes": scheme products of the selected type.
+  Future<void> _loadSchemes() async {
+    setState(() {
+      _schemesLoading = true;
+      _schemes = [];
+      _instances = [];
+      _schemeCardPage = 0;
+      _instanceIndex = 0;
+      _showRewards = false;
+    });
+    _clearHistory();
+
+    final res = await PassbookApi.fetchPassbook(
+      schemeType: _selectedSchemeType,
+    );
+    if (!mounted) return;
+
+    setState(() {
+      _schemesLoading = false;
+      _schemes = res?.data ?? const [];
+    });
+
+    await _loadInstances();
+  }
+
+  /// Level "instances": enrollments of the scheme shown in the selector.
+  /// Highest "Monthly Scheme N" first (same order as the home screen);
+  /// rows without instanceNo keep API order at the end.
+  Future<void> _loadInstances() async {
+    if (_schemes.isEmpty) {
+      if (mounted) {
+        setState(() {
+          _instancesLoading = false;
+          _instances = [];
+          _instanceIndex = 0;
+        });
+      }
+      _clearHistory();
+      return;
+    }
+
+    final index = _schemeCardPage.clamp(0, _schemes.length - 1).toInt();
+    final scheme = _schemes[index];
+
+    setState(() {
+      _instancesLoading = true;
+      _instances = [];
+      _instanceIndex = 0;
+      _showRewards = false;
+    });
+    _clearHistory();
+
+    final res = await PassbookApi.fetchPassbook(
+      schemeType: _selectedSchemeType,
+      schemeId: scheme.schemeId,
+    );
+    if (!mounted) return;
+
+    final instances = res?.data ?? <PassbookModels>[];
+    instances.sort((a, b) {
+      final an = a.instanceNo ?? -(1 << 30);
+      final bn = b.instanceNo ?? -(1 << 30);
+      if (an != bn) return bn.compareTo(an);
+      final ad = a.dateOfJoining;
+      final bd = b.dateOfJoining;
+      if (ad == null && bd == null) return 0;
+      if (ad == null) return 1;
+      if (bd == null) return -1;
+      return bd.compareTo(ad);
+    });
+
+    setState(() {
+      _instancesLoading = false;
+      _instances = instances;
+      _instanceIndex = 0;
+    });
+
+    _fetchHistoryFor(_selectedInstance);
+  }
+
+  void _selectSchemeType(String type) {
+    if (_selectedSchemeType == type) return;
+    setState(() => _selectedSchemeType = type);
+    _loadSchemes();
+  }
+
+  void _selectInstance(int index) {
+    if (_instanceIndex == index) return;
+    setState(() => _instanceIndex = index);
+    _fetchHistoryFor(_selectedInstance);
+  }
+
+  // ============================================================
+  // RECEIPTS / REWARDS of the selected instance
+  // ============================================================
+
+  PassbookModels? get _selectedInstance {
+    if (_instances.isEmpty) return null;
+    final i = _instanceIndex.clamp(0, _instances.length - 1).toInt();
+    return _instances[i];
+  }
+
+  void _clearHistory() {
+    Provider.of<ReceiptsProvider>(context, listen: false).clear();
+    Provider.of<RewardProvider>(context, listen: false).clear();
+  }
+
+  /// Receipts + rewards of one enrollment. Passbook `savingsId` is the
+  /// UserSavings document id used by /savings/{id}/receipts|rewards.
+  Future<void> _fetchHistoryFor(PassbookModels? inst) async {
+    _clearHistory();
+    if (inst == null || inst.savingsId.isEmpty) return;
+
+    await Future.wait([
+      Provider.of<ReceiptsProvider>(
+        context,
+        listen: false,
+      ).fetchReceipts(inst.savingsId),
+      Provider.of<RewardProvider>(
+        context,
+        listen: false,
+      ).fetchRewards(inst.savingsId),
+    ]);
+  }
+
+  // ============================================================
+  // MONTHLY PAYMENT  (existing instance -> /monthly/pay)
+  // ============================================================
+
+  /// Finds the backend scheme that matches a passbook entry.
+  /// Tries schemeId, then the display code, then name+asset, then the
+  /// first monthly scheme of the same asset as a fallback.
+  SchemeModel? _resolveScheme(List<SchemeModel> schemes, PassbookModels data) {
+    if (data.schemeId.isNotEmpty) {
+      for (final s in schemes) {
+        if (s.id == data.schemeId) return s;
+      }
+    }
+    if (data.allocatedId.isNotEmpty) {
+      for (final s in schemes) {
+        if (s.schemeCode == data.allocatedId) return s;
+      }
+    }
+    for (final s in schemes) {
+      if (s.name == data.schemeName &&
+          s.assetType.toLowerCase() == data.assetType.toLowerCase()) {
+        return s;
+      }
+    }
+    for (final s in schemes) {
+      if (s.schemaType.toLowerCase() == 'monthly' &&
+          s.assetType.toLowerCase() == data.assetType.toLowerCase()) {
+        return s;
+      }
+    }
+    return null;
+  }
+
+  /// MONTHLY tab: opens the "Add Monthly Scheme" form. The user picks a
+  /// monthly scheme (again - e.g. scheme 2) and enters an amount; the
+  /// limits come from the selected scheme and payment continues in
+  /// DidigoldScreen -> POST /api/v1/monthly/pay for existing instances.
+  Future<void> _payMonthlyScheme(PassbookModels data) async {
+    final schemeProvider = Provider.of<SchemeProvider>(context, listen: false);
+    final scheme = _resolveScheme(schemeProvider.schemes, data);
+    final existingInstance = data.instanceNo ?? data.schemeInstance;
+
+    final selection = await Navigator.of(context).push<MonthlySchemeSelection>(
+      MaterialPageRoute(
+        builder: (_) => MonthlySchemeFormScreen(
+          preselectedSchemeId: scheme?.id,
+          preselectedInstance: existingInstance,
+        ),
+      ),
+    );
+    if (selection == null || !mounted) return;
+
+    final s = selection.scheme;
+
+    // Existing "Monthly Scheme N" -> its UserSavings _id so the backend
+    // credits that instance. In the passbook response `savingsId` IS the
+    // UserSavings _id (userSavingsId holds the "SAV..." display code).
+    // New enrollment -> null; the payment screen joins via /monthly/join.
+    final savingsId = existingInstance != null && data.savingsId.isNotEmpty
+        ? data.savingsId
+        : null;
+
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => DidigoldScreen(
+          isSilverScheme: s.assetType.toLowerCase() == 'silver',
+          schemeId: s.id,
+          name: s.name,
+          maturityDate: s.maturityDate,
+          purity: s.purity,
+          schemeInstance: selection.instance,
+          savingsId: savingsId,
+        ),
+      ),
+    );
+
+    if (mounted) {
+      await _loadSchemes();
+    }
+  }
+
+  // ============================================================
+  // HELPERS
+  // ============================================================
 
   String formatAmount(num amount) {
     if (amount >= 10000000) {
       return '${(amount / 10000000).toStringAsFixed(1)}Cr';
     }
-
     if (amount >= 100000) {
       return '${(amount / 100000).toStringAsFixed(1)}L';
     }
-
     if (amount >= 1000) {
       return '${(amount / 1000).toStringAsFixed(1)}K';
     }
-
     return amount.toStringAsFixed(0);
   }
 
-  @override
-  void dispose() {
-    _schemeCardController.dispose();
-    super.dispose();
+  int _countFor(String type) {
+    for (final t in _typeRows) {
+      if (t.schemeType.toLowerCase() == type) return t.schemeCount;
+    }
+    return 0;
   }
 
   final p = (double s, FontWeight w, Color c) =>
       GoogleFonts.poppins(fontSize: s, fontWeight: w, color: c, height: 1.2);
 
-  Widget _dotIndicator({required int count, required int currentPage}) {
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: List.generate(count, (i) {
-        final on = i == currentPage;
-        return AnimatedContainer(
-          duration: const Duration(milliseconds: 200),
-          margin: const EdgeInsets.symmetric(horizontal: 4),
-          width: on ? 18 : 7,
-          height: 7,
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(4),
-            color: on ? const Color(0xFF3A0013) : Colors.grey.shade300,
-          ),
-        );
-      }),
-    );
-  }
-
-  // ---------------------------------------------------------------------------
-  // TRANSACTION TABLE HELPERS
-  // ---------------------------------------------------------------------------
-
-  /// One header cell. Same flex + same alignment as the matching row cell.
-  Widget _txnHeaderCell(
-    String label,
-    int flex,
-    TextStyle Function(double, FontWeight, Color) p,
-  ) {
-    return Expanded(
-      flex: flex,
-      child: Align(
-        alignment: Alignment.centerLeft,
-        child: FittedBox(
-          fit: BoxFit.scaleDown,
-          alignment: Alignment.centerLeft,
-          child: Text(
-            label,
-            maxLines: 1,
-            style: p(10, FontWeight.w500, const Color(0xFF7D7D7D)),
-          ),
-        ),
-      ),
-    );
-  }
-
-  /// One data cell. Same flex + same alignment as the matching header cell.
-  Widget _txnCell(
-    String text,
-    int flex,
-    TextStyle Function(double, FontWeight, Color) p, {
-    FontWeight weight = FontWeight.w500,
-    Color color = const Color(0xFF2D2D2D),
-  }) {
-    return Expanded(
-      flex: flex,
-      child: Align(
-        alignment: Alignment.centerLeft,
-        child: FittedBox(
-          fit: BoxFit.scaleDown,
-          alignment: Alignment.centerLeft,
-          child: Text(
-            text,
-            maxLines: 1,
-            style: p(11, weight, color),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildTxnHeader(TextStyle Function(double, FontWeight, Color) p) {
-    return Padding(
-      // Match the row card: horizontal padding + border width
-      padding: const EdgeInsets.symmetric(
-        horizontal: _rowSidePadding + _rowBorderWidth,
-      ),
-      child: Row(
-        children: [
-          _txnHeaderCell('Status', _colStatus, p),
-          _txnHeaderCell('Date', _colDate, p),
-          _txnHeaderCell('Amount', _colAmount, p),
-          _txnHeaderCell('Purity', _colPurity, p),
-          _txnHeaderCell('Gold Rate', _colRate, p),
-          _txnHeaderCell('Saved Weight', _colWeight, p),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildTxnRow(
-    dynamic t,
-    TextStyle Function(double, FontWeight, Color) p,
-  ) {
-    final date = DateTime.tryParse(t.createdAt.toString());
-
-    final purityText = (t.purity == null || t.purity!.trim().isEmpty)
-        ? '-'
-        : t.purity!.toUpperCase();
-
-    final rateText = t.goldRate != null ? '₹${t.goldRate!}' : '-';
-
-    final weightText = '${(t.grams).toStringAsFixed(4)}g';
-
-    return Container(
-      margin: const EdgeInsets.only(bottom: 8),
-      padding: const EdgeInsets.symmetric(
-        horizontal: _rowSidePadding,
-        vertical: 10,
-      ),
-      decoration: BoxDecoration(
-        color: const Color(0xFFF9F9F9),
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(
-          color: const Color(0xFFE5E5E5),
-          width: _rowBorderWidth,
-        ),
-      ),
-      child: Row(
-        children: [
-          // Status
-          Expanded(
-            flex: _colStatus,
-            child: const Align(
-              alignment: Alignment.centerLeft,
-              child: Icon(
-                Icons.check_circle,
-                size: 14,
-                color: Color(0xFF79D09C),
-              ),
-            ),
-          ),
-          // Date
-          _txnCell(
-            date != null ? DateFormat('dd MMM').format(date) : '-',
-            _colDate,
-            p,
-          ),
-          // Amount
-          _txnCell('₹${formatAmount(t.amount)}', _colAmount, p),
-          // Purity
-          _txnCell(purityText, _colPurity, p, weight: FontWeight.w600),
-          // Gold Rate
-          _txnCell(rateText, _colRate, p),
-          // Saved Weight
-          _txnCell(weightText, _colWeight, p),
-        ],
-      ),
-    );
-  }
+  // ============================================================
+  // BUILD
+  // ============================================================
 
   @override
   Widget build(BuildContext context) {
-    final p = (double s, FontWeight w, Color c) =>
-        GoogleFonts.poppins(fontSize: s, fontWeight: w, color: c, height: 1.2);
-
     return WillPopScope(
       onWillPop: () => ExitDialog.show(context),
       child: Scaffold(
-        backgroundColor: const Color.fromARGB(255, 255, 255, 255),
+        backgroundColor: const Color(0xFFF7F7F7),
         appBar: PreferredSize(
           preferredSize: const Size.fromHeight(80),
           child: AppBar(
@@ -379,436 +420,62 @@ class _PassbookScreenState extends State<PassbookScreen> {
         body: Container(
           margin: const EdgeInsets.fromLTRB(8, 0, 8, 8),
           color: const Color(0xFFF7F7F7),
-          child: Column(
-            children: [
-              Expanded(
-                child: SingleChildScrollView(
-                  padding: const EdgeInsets.all(14),
-                  child: Column(
-                    children: [
-                      // DAILY / MONTHLY / ANYTIME TABS
-                      Consumer<PassbookProviders>(
-                        builder: (context, provider, child) {
-                          final all = provider.schemes;
-                          return _buildSchemeTypeTabs(all);
-                        },
-                      ),
-                      const SizedBox(height: 16),
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                // ── LEVEL 1: Daily / Monthly / Anytime tabs ──
+                _buildSchemeTypeTabs(),
+                const SizedBox(height: 16),
 
-                      // SCHEME CARD CAROUSEL
-                      Consumer<PassbookProviders>(
-                        builder: (context, provider, child) {
-                          if (provider.isLoading) {
-                            return const SizedBox(
-                              height: 260,
-                              child: Center(child: CircularProgressIndicator()),
-                            );
-                          }
+                // ── LEVEL 2: scheme cards carousel ──
+                _buildSchemeCarousel(),
+                const SizedBox(height: 12),
 
-                          final schemes =
-                              _schemesForSelectedTab(provider.schemes);
+                // ── LEVEL 3: instance chips ("Monthly Scheme N" ...) ──
+                _buildInstanceChips(),
+                const SizedBox(height: 12),
 
-                          if (schemes.isEmpty) {
-                            return SizedBox(
-                              height: 260,
-                              child: Center(
-                                child: Text(
-                                  'No schemes found',
-                                  style: p(
-                                    14,
-                                    FontWeight.w500,
-                                    Colors.grey.shade500,
-                                  ),
-                                ),
-                              ),
-                            );
-                          }
+                // ── Selected instance detail ──
+                _buildInstanceCard(),
+                const SizedBox(height: 12),
 
-                          return Column(
-                            children: [
-                              SizedBox(
-                                height:
-                                    MediaQuery.of(context).size.height * 0.45,
-                                child: PageView.builder(
-                                  controller: _schemeCardController,
-                                  itemCount: schemes.length,
-                                  onPageChanged: (i) async {
-                                    setState(() => _schemeCardPage = i);
+                // ── Target achieved (selected instance) ──
+                _buildTargetCard(),
+                const SizedBox(height: 12),
 
-                                    final scheme = schemes[i];
+                // ── Receipts / Rewards toggle ──
+                _buildRewardsToggle(),
+                const SizedBox(height: 18),
 
-                                    // Clear old history before loading the
-                                    // selected scheme's receipts and rewards.
-                                    Provider.of<ReceiptsProvider>(
-                                      context,
-                                      listen: false,
-                                    ).clear();
-                                    Provider.of<RewardProvider>(
-                                      context,
-                                      listen: false,
-                                    ).clear();
-
-                                    await _fetchSchemeHistory(scheme.savingsId);
-                                  },
-                                  itemBuilder: (context, index) {
-                                    final data = schemes[index];
-                                    return _schemeCard(p, data);
-                                  },
-                                ),
-                              ),
-
-                              // Dots only when more than 1 scheme
-                              if (schemes.length > 1) ...[
-                                const SizedBox(height: 10),
-                                _dotIndicator(
-                                  count: schemes.length,
-                                  currentPage: _schemeCardPage,
-                                ),
-                              ],
-                            ],
-                          );
-                        },
-                      ),
-
-                      const SizedBox(height: 12),
-
-                      // TARGET ACHIEVED SECTION
-                      Consumer<PassbookProviders>(
-                        builder: (context, passbookProvider, child) {
-                          final visibleSchemes = _schemesForSelectedTab(
-                            passbookProvider.schemes,
-                          );
-
-                          if (passbookProvider.isLoading ||
-                              visibleSchemes.isEmpty) {
-                            return const SizedBox();
-                          }
-
-                          if (_schemeCardPage >= visibleSchemes.length) {
-                            return const SizedBox();
-                          }
-
-                          final currentScheme = visibleSchemes[_schemeCardPage];
-
-                          final percentage =
-                              currentScheme.targetAchievedPercentage;
-
-                          // Hide everything if percentage is 0 or null
-                          if (percentage <= 0) {
-                            return const SizedBox();
-                          }
-
-                          return Container(
-                            margin: const EdgeInsets.only(bottom: 12),
-                            width: double.infinity,
-                            padding: const EdgeInsets.all(10),
-                            decoration: BoxDecoration(
-                              color: const Color(0xFFF7F7F7),
-                              borderRadius: BorderRadius.circular(8),
-                              border: Border.all(
-                                color: const Color(0xFFE5E5E5),
-                              ),
-                            ),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Row(
-                                  children: [
-                                    Text(
-                                      'Target Achieved',
-                                      style: p(
-                                        11,
-                                        FontWeight.w500,
-                                        const Color(0xFF5A5A5A),
-                                      ),
-                                    ),
-                                    const Spacer(),
-                                    Text(
-                                      '${(percentage > 100 ? 100 : percentage).toStringAsFixed(0)}% Completed',
-                                      style: p(
-                                        11,
-                                        FontWeight.w600,
-                                        const Color(0xFF00A651),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                                const SizedBox(height: 6),
-                                ClipRRect(
-                                  borderRadius: BorderRadius.circular(3),
-                                  child: LinearProgressIndicator(
-                                    value: percentage / 100,
-                                    minHeight: 6,
-                                    backgroundColor: const Color(0xFFE1E1E1),
-                                    color: const Color(0xFF00A651),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          );
-                        },
-                      ),
-
-                      // TOGGLE: Receipts / Rewards
-                      Container(
-                        padding: const EdgeInsets.all(4),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFFECECEE),
-                          borderRadius: BorderRadius.circular(14),
-                        ),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: InkWell(
-                                onTap: () =>
-                                    setState(() => _showRewards = false),
-                                borderRadius: BorderRadius.circular(10),
-                                child: Container(
-                                  height: 34,
-                                  decoration: BoxDecoration(
-                                    gradient: _showRewards
-                                        ? null
-                                        : const LinearGradient(
-                                            colors: [
-                                              Color(0xFF3A0013),
-                                              Color(0xFFD1004C),
-                                            ],
-                                          ),
-                                    color: _showRewards
-                                        ? Colors.transparent
-                                        : null,
-                                    borderRadius: BorderRadius.circular(10),
-                                  ),
-                                  child: Center(
-                                    child: Text(
-                                      'Receipts',
-                                      style: p(
-                                        12,
-                                        FontWeight.w600,
-                                        _showRewards
-                                            ? const Color(0xFF80869A)
-                                            : Colors.white,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                            Expanded(
-                              child: InkWell(
-                                onTap: () =>
-                                    setState(() => _showRewards = true),
-                                borderRadius: BorderRadius.circular(10),
-                                child: Container(
-                                  height: 34,
-                                  decoration: BoxDecoration(
-                                    gradient: _showRewards
-                                        ? const LinearGradient(
-                                            colors: [
-                                              Color(0xFF3A0013),
-                                              Color(0xFFD1004C),
-                                            ],
-                                          )
-                                        : null,
-                                    color: _showRewards
-                                        ? null
-                                        : Colors.transparent,
-                                    borderRadius: BorderRadius.circular(10),
-                                  ),
-                                  child: Center(
-                                    child: Text(
-                                      'Rewards',
-                                      style: p(
-                                        12,
-                                        FontWeight.w600,
-                                        _showRewards
-                                            ? Colors.white
-                                            : const Color(0xFF80869A),
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-
-                      const SizedBox(height: 18),
-
-                      // RECEIPTS SECTION
-                      if (!_showRewards) ...[
-                        Align(
-                          alignment: Alignment.centerLeft,
-                          child: Text(
-                            'Transaction History',
-                            style: p(
-                              14,
-                              FontWeight.w600,
-                              const Color(0xFF2F2F2F),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(height: 18),
-
-                        // Aligned table header
-                        _buildTxnHeader(p),
-                        const SizedBox(height: 10),
-
-                        // Aligned table rows
-                        Consumer<ReceiptsProvider>(
-                          builder: (context, provider, child) {
-                            if (provider.isLoading) {
-                              return const Center(
-                                child: CircularProgressIndicator(),
-                              );
-                            }
-
-                            final txns = provider.receipts;
-
-                            if (txns.isEmpty) {
-                              return const Padding(
-                                padding: EdgeInsets.all(20),
-                                child: Text("No transactions found"),
-                              );
-                            }
-
-                            return Column(
-                              children:
-                                  txns.map((t) => _buildTxnRow(t, p)).toList(),
-                            );
-                          },
-                        ),
-                      ]
-                      // REWARDS SECTION
-                      else ...[
-                        Align(
-                          alignment: Alignment.centerLeft,
-                          child: Text(
-                            'Rewards History',
-                            style: p(
-                              14,
-                              FontWeight.w600,
-                              const Color(0xFF2F2F2F),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(height: 18),
-                        Consumer<RewardProvider>(
-                          builder: (context, provider, child) {
-                            if (provider.isLoading) {
-                              return const Center(
-                                child: CircularProgressIndicator(),
-                              );
-                            }
-
-                            final rewards = provider.rewards;
-
-                            if (rewards.isEmpty) {
-                              return Column(
-                                children: [
-                                  const SizedBox(height: 18),
-                                  Image.asset(
-                                    'assets/images/img19.png',
-                                    width: 180,
-                                    height: 180,
-                                    fit: BoxFit.contain,
-                                  ),
-                                  const SizedBox(height: 12),
-                                  Text(
-                                    "No rewards found",
-                                    style: p(13, FontWeight.w500, Colors.grey),
-                                  ),
-                                  const SizedBox(height: 18),
-                                ],
-                              );
-                            }
-
-                            return Column(
-                              children: rewards.map((reward) {
-                                final date = DateTime.tryParse(
-                                  reward.date.toString(),
-                                );
-
-                                return Container(
-                                  margin: const EdgeInsets.only(bottom: 10),
-                                  padding: const EdgeInsets.all(12),
-                                  decoration: BoxDecoration(
-                                    color: Colors.white,
-                                    borderRadius: BorderRadius.circular(10),
-                                    border: Border.all(
-                                      color: const Color(0xFFE5E5E5),
-                                    ),
-                                  ),
-                                  child: Row(
-                                    children: [
-                                      const Icon(
-                                        Icons.card_giftcard,
-                                        color: Color(0xFFF4BE45),
-                                        size: 22,
-                                      ),
-                                      const SizedBox(width: 12),
-                                      Expanded(
-                                        child: Column(
-                                          crossAxisAlignment:
-                                              CrossAxisAlignment.start,
-                                          children: [
-                                            Text(
-                                              reward.type,
-                                              style: p(
-                                                13,
-                                                FontWeight.w600,
-                                                const Color(0xFF2D2D2D),
-                                              ),
-                                            ),
-                                            const SizedBox(height: 4),
-                                            Text(
-                                              reward.description,
-                                              style: p(
-                                                11,
-                                                FontWeight.w400,
-                                                Colors.grey,
-                                              ),
-                                            ),
-                                            const SizedBox(height: 4),
-                                            Text(
-                                              date != null
-                                                  ? DateFormat(
-                                                      'dd MMM yyyy',
-                                                    ).format(date)
-                                                  : '-',
-                                              style: p(
-                                                10,
-                                                FontWeight.w400,
-                                                Colors.grey,
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                      ),
-                                      Text(
-                                        "${reward.amount} pts",
-                                        style: p(
-                                          14,
-                                          FontWeight.w700,
-                                          const Color(0xFF00A651),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                );
-                              }).toList(),
-                            );
-                          },
-                        ),
-                        const SizedBox(height: 18),
-                      ],
-                      const SizedBox(height: 16),
-                    ],
+                if (!_showRewards) ...[
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      'Transaction History',
+                      style: p(14, FontWeight.w600, const Color(0xFF2F2F2F)),
+                    ),
                   ),
-                ),
-              ),
-            ],
+                  const SizedBox(height: 18),
+                  _buildTxnHeader(p),
+                  const SizedBox(height: 10),
+                  _buildTransactions(),
+                ] else ...[
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      'Rewards History',
+                      style: p(14, FontWeight.w600, const Color(0xFF2F2F2F)),
+                    ),
+                  ),
+                  const SizedBox(height: 18),
+                  _buildRewards(),
+                  const SizedBox(height: 18),
+                ],
+                const SizedBox(height: 16),
+              ],
+            ),
           ),
         ),
         bottomNavigationBar: const Padding(
@@ -819,7 +486,11 @@ class _PassbookScreenState extends State<PassbookScreen> {
     );
   }
 
-  Widget _buildSchemeTypeTabs(List<PassbookModels> allSchemes) {
+  // ============================================================
+  // LEVEL 1 — TYPE TABS
+  // ============================================================
+
+  Widget _buildSchemeTypeTabs() {
     const tabs = [
       {'type': 'daily', 'label': 'Daily'},
       {'type': 'monthly', 'label': 'Monthly'},
@@ -837,14 +508,12 @@ class _PassbookScreenState extends State<PassbookScreen> {
           final type = tab['type']!;
           final label = tab['label']!;
           final isSelected = _selectedSchemeType == type;
-          final count = allSchemes
-              .where((scheme) => scheme.schemeType.toLowerCase() == type)
-              .length;
+          final count = _countFor(type);
 
           return Expanded(
             child: InkWell(
               borderRadius: BorderRadius.circular(10),
-              onTap: () => _selectSchemeTab(type),
+              onTap: () => _selectSchemeType(type),
               child: AnimatedContainer(
                 duration: const Duration(milliseconds: 200),
                 height: 42,
@@ -864,10 +533,10 @@ class _PassbookScreenState extends State<PassbookScreen> {
                       child: Text(
                         label,
                         overflow: TextOverflow.ellipsis,
-                        style: GoogleFonts.poppins(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: isSelected
+                        style: p(
+                          12,
+                          FontWeight.w600,
+                          isSelected
                               ? Colors.white
                               : const Color(0xFF80869A),
                         ),
@@ -886,11 +555,11 @@ class _PassbookScreenState extends State<PassbookScreen> {
                         borderRadius: BorderRadius.circular(10),
                       ),
                       child: Text(
-                        '$count',
-                        style: GoogleFonts.poppins(
-                          fontSize: 10,
-                          fontWeight: FontWeight.w600,
-                          color: isSelected
+                        _typesLoading ? '…' : '$count',
+                        style: p(
+                          10,
+                          FontWeight.w600,
+                          isSelected
                               ? Colors.white
                               : const Color(0xFF666666),
                         ),
@@ -906,11 +575,188 @@ class _PassbookScreenState extends State<PassbookScreen> {
     );
   }
 
-  // Scheme card widget
-  Widget _schemeCard(
+  // ============================================================
+  // LEVEL 2 — SCHEME BUTTONS
+  // ============================================================
+
+  Widget _buildSchemeCarousel() {
+  if (_schemesLoading) {
+    return const SizedBox(
+      height: 260,
+      child: Center(child: CircularProgressIndicator()),
+    );
+  }
+
+  if (_schemes.isEmpty) {
+    final label = _selectedSchemeType[0].toUpperCase() +
+        _selectedSchemeType.substring(1);
+
+    return SizedBox(
+      height: 260,
+      child: Center(
+        child: Text(
+          'No $label schemes found',
+          style: p(14, FontWeight.w500, Colors.grey.shade500),
+        ),
+      ),
+    );
+  }
+
+  // All types (Daily / Monthly / Anytime): tappable scheme buttons,
+  // same design as the Monthly tab.
+  return _buildSchemeButtons();
+}
+
+
+  /// Scheme products as tappable text buttons — tap one to load its
+  /// instances below.
+  Widget _buildSchemeButtons() {
+    return SizedBox(
+      width: double.infinity,
+      child: Wrap(
+        spacing: 8,
+        runSpacing: 8,
+        alignment: WrapAlignment.center,
+        children: List.generate(_schemes.length, (i) {
+          final scheme = _schemes[i];
+          final on = i == _schemeCardPage;
+          final label = scheme.schemeName.isNotEmpty
+              ? scheme.schemeName
+              : (scheme.allocatedId.isNotEmpty
+                    ? scheme.allocatedId
+                    : 'Scheme ${i + 1}');
+
+          return GestureDetector(
+            onTap: () {
+              if (i == _schemeCardPage) return;
+              setState(() => _schemeCardPage = i);
+              _loadInstances();
+            },
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 180),
+              alignment: Alignment.center,
+              padding: const EdgeInsets.symmetric(
+                horizontal: 16,
+                vertical: 10,
+              ),
+              decoration: BoxDecoration(
+                gradient: on
+                    ? const LinearGradient(
+                        colors: [Color(0xFF3A0013), Color(0xFFD1004C)],
+                      )
+                    : null,
+                color: on ? null : Colors.white,
+                borderRadius: BorderRadius.circular(20),
+                border: Border.all(
+                  color: on ? Colors.transparent : const Color(0xFFE2E2E2),
+                ),
+              ),
+              child: Text(
+                label,
+                style: p(
+                  12,
+                  FontWeight.w600,
+                  on ? Colors.white : const Color(0xFF555555),
+                ),
+              ),
+            ),
+          );
+        }),
+      ),
+    );
+  }
+
+  // ============================================================
+  // LEVEL 3 — INSTANCE CHIPS
+  // ============================================================
+
+  /// Chips like "Monthly Scheme 1 / 2 / 3" — one per enrollment of the
+  /// selected scheme. Hidden when there is only one instance.
+  Widget _buildInstanceChips() {
+    if (_instancesLoading || _instances.length <= 1) {
+      return const SizedBox.shrink();
+    }
+
+    return SizedBox(
+      height: 36,
+      child: ListView.separated(
+        scrollDirection: Axis.horizontal,
+        physics: const BouncingScrollPhysics(),
+        itemCount: _instances.length,
+        separatorBuilder: (_, __) => const SizedBox(width: 8),
+        itemBuilder: (context, i) {
+          final inst = _instances[i];
+          final on = i == _instanceIndex;
+          final label = inst.schemeName.isNotEmpty
+              ? inst.schemeName
+              : 'Scheme ${inst.instanceNo ?? i + 1}';
+
+          return GestureDetector(
+            onTap: () => _selectInstance(i),
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 180),
+              alignment: Alignment.center,
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              decoration: BoxDecoration(
+                gradient: on
+                    ? const LinearGradient(
+                        colors: [Color(0xFF3A0013), Color(0xFFD1004C)],
+                      )
+                    : null,
+                color: on ? null : Colors.white,
+                borderRadius: BorderRadius.circular(20),
+                border: Border.all(
+                  color: on ? Colors.transparent : const Color(0xFFE2E2E2),
+                ),
+              ),
+              child: Text(
+                label,
+                style: p(
+                  11,
+                  FontWeight.w600,
+                  on ? Colors.white : const Color(0xFF555555),
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  // ============================================================
+  // SELECTED INSTANCE DETAIL CARD
+  // ============================================================
+
+  Widget _buildInstanceCard() {
+    if (_instancesLoading) {
+      return const SizedBox(
+        height: 200,
+        child: Center(child: CircularProgressIndicator()),
+      );
+    }
+
+    final data = _selectedInstance;
+    if (data == null) {
+      return const SizedBox.shrink();
+    }
+
+    return _instanceDetailCard(p, data);
+  }
+
+  /// Rich detail card of one enrollment (instances level fields).
+  Widget _instanceDetailCard(
     TextStyle Function(double, FontWeight, Color) p,
     PassbookModels data,
   ) {
+    final isMonthly = _selectedSchemeType == 'monthly';
+    final statusText = data.statusLabel.isNotEmpty
+        ? data.statusLabel
+        : data.status;
+    final statusColor = data.status.toLowerCase() == 'active'
+        ? const Color(0xFF168348)
+        : const Color(0xFFC62828);
+
     return Container(
       margin: const EdgeInsets.symmetric(horizontal: 2),
       width: double.infinity,
@@ -939,9 +785,26 @@ class _PassbookScreenState extends State<PassbookScreen> {
                     data.schemeName.toUpperCase(),
                     textAlign: TextAlign.center,
                     style: p(12, FontWeight.w700, Colors.white),
-                  ),
+                  ), 
                 ),
-                const Icon(Icons.help, color: Colors.white, size: 14),
+                if (statusText.isNotEmpty)
+                  Container(
+                    margin: const EdgeInsets.only(left: 8),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: statusColor.withValues(alpha: 0.18),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      statusText,
+                      style: p(9, FontWeight.w600, Colors.white),
+                    ),
+                  )
+                else
+                  const Icon(Icons.help, color: Colors.white, size: 14),
               ],
             ),
           ),
@@ -950,7 +813,14 @@ class _PassbookScreenState extends State<PassbookScreen> {
             children: [
               Expanded(child: _kv(p, 'Scheme Name', data.schemeName)),
               Expanded(
-                child: _kv(p, 'Scheme ID', data.allocatedId, right: true),
+                child: _kv(
+                  p,
+                  'Scheme ID',
+                  data.allocatedId.isNotEmpty
+                      ? data.allocatedId
+                      : data.schemeId,
+                  right: true,
+                ),
               ),
             ],
           ),
@@ -968,7 +838,9 @@ class _PassbookScreenState extends State<PassbookScreen> {
                 child: _kv(
                   p,
                   'Average Rate / g',
-                  '₹${data.averageRate.toStringAsFixed(2)}',
+                  data.averageRate > 0
+                      ? '₹${data.averageRate.toStringAsFixed(2)}'
+                      : '-',
                   right: true,
                 ),
               ),
@@ -981,7 +853,7 @@ class _PassbookScreenState extends State<PassbookScreen> {
                 child: _kv(
                   p,
                   'Saved Weight',
-                  '${(data.savedWeight).toStringAsFixed(4)}g',
+                  '${data.savedWeight.toStringAsFixed(4)}g',
                 ),
               ),
               Expanded(
@@ -997,51 +869,6 @@ class _PassbookScreenState extends State<PassbookScreen> {
           ),
           const SizedBox(height: 10),
           // Reward + Total Gold
-          Container(
-            padding: const EdgeInsets.all(8),
-            decoration: BoxDecoration(
-              gradient: const LinearGradient(
-                colors: [Color(0xFF3A0013), Color(0xFFD1004C)],
-              ),
-              borderRadius: BorderRadius.circular(8),
-            ),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    'Rewards :   ${data.rewardsEarned.toStringAsFixed(0)} pts',
-                    style: p(10, FontWeight.w600, const Color(0xFFF4BE45)),
-                  ),
-                ),
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 15,
-                    vertical: 5,
-                  ),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFFB13A49),
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: Row(
-                    children: [
-                      const Icon(
-                        Icons.monetization_on,
-                        size: 14,
-                        color: Color(0xFFF4BE45),
-                      ),
-                      const SizedBox(width: 4),
-                      Text(
-                        'Total ${data.assetType} Saved\n${data.totalGoldSaved.toStringAsFixed(4)}g',
-                        style: p(8, FontWeight.w500, Colors.white),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 10),
-          // Date of Joining
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
             decoration: BoxDecoration(
@@ -1072,13 +899,438 @@ class _PassbookScreenState extends State<PassbookScreen> {
                               '${_monthName(data.maturityDate!.month)} '
                               '${data.maturityDate!.year}'
                         : '-',
+                    right: true,
                   ),
                 ),
               ],
             ),
           ),
+          // Remaining time
+       
         ],
       ),
+    );
+  }
+
+  // ============================================================
+  // TARGET ACHIEVED (selected instance)
+  // ============================================================
+
+  Widget _buildTargetCard() {
+    final data = _selectedInstance;
+    if (_instancesLoading || data == null) return const SizedBox();
+
+    final percentage = data.targetAchievedPercentage;
+    if (percentage <= 0) return const SizedBox();
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 12),
+      width: double.infinity,
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF7F7F7),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: const Color(0xFFE5E5E5)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Text(
+                'Target Achieved',
+                style: p(11, FontWeight.w500, const Color(0xFF5A5A5A)),
+              ),
+              const Spacer(),
+              Text(
+                '${(percentage > 100 ? 100 : percentage).toStringAsFixed(0)}% Completed',
+                style: p(11, FontWeight.w600, const Color(0xFF00A651)),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(3),
+            child: LinearProgressIndicator(
+              value: percentage / 100,
+              minHeight: 6,
+              backgroundColor: const Color(0xFFE1E1E1),
+              color: const Color(0xFF00A651),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // ============================================================
+  // RECEIPTS / REWARDS TOGGLE
+  // ============================================================
+
+  Widget _buildRewardsToggle() {
+    return Container(
+      padding: const EdgeInsets.all(4),
+      decoration: BoxDecoration(
+        color: const Color(0xFFECECEE),
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: InkWell(
+              onTap: () => setState(() => _showRewards = false),
+              borderRadius: BorderRadius.circular(10),
+              child: Container(
+                height: 34,
+                decoration: BoxDecoration(
+                  gradient: _showRewards
+                      ? null
+                      : const LinearGradient(
+                          colors: [
+                            Color(0xFF3A0013),
+                            Color(0xFFD1004C),
+                          ],
+                        ),
+                  color: _showRewards ? Colors.transparent : null,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Center(
+                  child: Text(
+                    'Receipts',
+                    style: p(
+                      12,
+                      FontWeight.w600,
+                      _showRewards
+                          ? const Color(0xFF80869A)
+                          : Colors.white,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          Expanded(
+            child: InkWell(
+              onTap: () => setState(() => _showRewards = true),
+              borderRadius: BorderRadius.circular(10),
+              child: Container(
+                height: 34,
+                decoration: BoxDecoration(
+                  gradient: _showRewards
+                      ? const LinearGradient(
+                          colors: [
+                            Color(0xFF3A0013),
+                            Color(0xFFD1004C),
+                          ],
+                        )
+                      : null,
+                  color: _showRewards ? null : Colors.transparent,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Center(
+                  child: Text(
+                    'Rewards',
+                    style: p(
+                      12,
+                      FontWeight.w600,
+                      _showRewards
+                          ? Colors.white
+                          : const Color(0xFF80869A),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // ============================================================
+  // TRANSACTIONS (receipts of the selected instance)
+  // ============================================================
+
+  Widget _buildTransactions() {
+    return Consumer<ReceiptsProvider>(
+      builder: (context, provider, child) {
+        if (provider.isLoading) {
+          return const Center(child: CircularProgressIndicator());
+        }
+
+        final txns = provider.receipts;
+
+        if (txns.isEmpty) {
+          return const Padding(
+            padding: EdgeInsets.all(20),
+            child: Text('No transactions found'),
+          );
+        }
+
+        return Column(
+          children: txns.map((t) => _buildTxnRow(t, p)).toList(),
+        );
+      },
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // TRANSACTION TABLE HELPERS
+  // ---------------------------------------------------------------------------
+
+  /// One header cell. Same flex + same alignment as the matching row cell.
+  Widget _txnHeaderCell(
+    String label,
+    int flex,
+    TextStyle Function(double, FontWeight, Color) p,
+  ) {
+    return Expanded(
+      flex: flex,
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          alignment: Alignment.centerLeft,
+          child: Text(
+            label,
+            maxLines: 1,
+            style: p(10, FontWeight.w500, const Color(0xFF7D7D7D)),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// One data cell. Same flex + same alignment as the matching header cell.
+  Widget _txnCell(
+    String text,
+    int flex,
+    TextStyle Function(double, FontWeight, Color) p, {
+    FontWeight weight = FontWeight.w500,
+    Color color = const Color(0xFF2D2D2D),
+  }) {
+    return Expanded(
+      flex: flex,
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          alignment: Alignment.centerLeft,
+          child: Text(text, maxLines: 1, style: p(11, weight, color)),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTxnHeader(TextStyle Function(double, FontWeight, Color) p) {
+    return Padding(
+      // Match the row card: horizontal padding + border width
+      padding: const EdgeInsets.symmetric(
+        horizontal: _rowSidePadding + _rowBorderWidth,
+      ),
+      child: Row(
+        children: [
+          _txnHeaderCell('Status', _colStatus, p),
+          _txnHeaderCell('Date', _colDate, p),
+          _txnHeaderCell('Amount', _colAmount, p),
+          _txnHeaderCell('Purity', _colPurity, p),
+          _txnHeaderCell('Gold Rate', _colRate, p),
+          _txnHeaderCell('Saved Weight', _colWeight, p),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTxnRow(
+    dynamic t,
+    TextStyle Function(double, FontWeight, Color) p,
+  ) {
+    final date = t.createdAt;
+
+    final purityText = (t.purity == null || t.purity!.trim().isEmpty)
+        ? '-'
+        : t.purity!.toUpperCase();
+
+    final rateText = t.goldRate != null ? '₹${t.goldRate!}' : '-';
+
+    final weightText = '${(t.grams).toStringAsFixed(4)}g';
+    final discountPct = t.discountPercentage;
+    final hasDiscount = discountPct != null && discountPct > 0;
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.symmetric(
+        horizontal: _rowSidePadding,
+        vertical: 10,
+      ),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF9F9F9),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(
+          color: const Color(0xFFE5E5E5),
+          width: _rowBorderWidth,
+        ),
+      ),
+      child: Row(
+        children: [
+          // Status
+          Expanded(
+            flex: _colStatus,
+            child: const Align(
+              alignment: Alignment.centerLeft,
+              child: Icon(
+                Icons.check_circle,
+                size: 14,
+                color: Color(0xFF79D09C),
+              ),
+            ),
+          ),
+          // Date
+          _txnCell(
+            date != null ? DateFormat('dd MMM').format(date) : '-',
+            _colDate,
+            p,
+          ),
+          // Amount (+ discount % underneath)
+          Expanded(
+            flex: _colAmount,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      '₹${formatAmount(t.amount)}',
+                      maxLines: 1,
+                      style: p(11, FontWeight.w500, const Color(0xFF2D2D2D)),
+                    ),
+                  ),
+                ),
+                if (hasDiscount)
+                  Text(
+                    '$discountPct% off',
+                    style: p(9, FontWeight.w700, const Color(0xFF00A651)),
+                  ),
+              ],
+            ),
+          ),
+          // Purity
+          _txnCell(purityText, _colPurity, p, weight: FontWeight.w600),
+          // Gold Rate
+          _txnCell(rateText, _colRate, p),
+          // Saved Weight
+          _txnCell(weightText, _colWeight, p),
+        ],
+      ),
+    );
+  }
+
+  // ============================================================
+  // REWARDS
+  // ============================================================
+
+  Widget _buildRewards() {
+    return Consumer<RewardProvider>(
+      builder: (context, provider, child) {
+        if (provider.isLoading) {
+          return const Center(child: CircularProgressIndicator());
+        }
+
+        final rewards = provider.rewards;
+
+        if (rewards.isEmpty) {
+          return Column(
+            children: [
+              const SizedBox(height: 18),
+              Image.asset(
+                'assets/images/img19.png',
+                width: 180,
+                height: 180,
+                fit: BoxFit.contain,
+              ),
+              const SizedBox(height: 12),
+              Text(
+                'No rewards found',
+                style: p(13, FontWeight.w500, Colors.grey),
+              ),
+              const SizedBox(height: 18),
+            ],
+          );
+        }
+
+        return Column(
+          children: rewards.map((reward) {
+            final date = reward.date;
+            final isDiscount =
+                reward.type.toLowerCase().contains('discount');
+            // Discounts show the percentage (10% first txn, then lower);
+            // bonuses / cashback show the rupee amount (e.g. ₹500 welcome).
+            final rightText = isDiscount && reward.percentage != null
+                ? '${reward.percentage}%'
+                : '₹${reward.amount == reward.amount.truncate()
+                    ? reward.amount.toStringAsFixed(0)
+                    : reward.amount.toStringAsFixed(2)}';
+            return Container(
+              margin: const EdgeInsets.only(bottom: 10),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: const Color(0xFFE5E5E5)),
+              ),
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.card_giftcard,
+                    color: Color(0xFFF4BE45),
+                    size: 22,
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          reward.type,
+                          style: p(
+                            13,
+                            FontWeight.w600,
+                            const Color(0xFF2D2D2D),
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          reward.description,
+                          style: p(11, FontWeight.w400, Colors.grey),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          date != null
+                              ? DateFormat('dd MMM yyyy').format(date)
+                              : '-',
+                          style: p(10, FontWeight.w400, Colors.grey),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Text(
+                    rightText,
+                    style: p(
+                      14,
+                      FontWeight.w700,
+                      const Color(0xFF00A651),
+                    ),
+                  ),
+                ],
+              ),
+            );
+          }).toList(),
+        );
+      },
     );
   }
 
@@ -1109,8 +1361,9 @@ class _PassbookScreenState extends State<PassbookScreen> {
     Color valueColor = const Color(0xFF2D2D2D),
   }) {
     return Column(
-      crossAxisAlignment:
-          right ? CrossAxisAlignment.end : CrossAxisAlignment.start,
+      crossAxisAlignment: right
+          ? CrossAxisAlignment.end
+          : CrossAxisAlignment.start,
       children: [
         Text(k, style: p(10, FontWeight.w400, const Color(0xFF7A7A7A))),
         const SizedBox(height: 4),

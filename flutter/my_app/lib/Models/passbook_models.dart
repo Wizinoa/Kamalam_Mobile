@@ -1,6 +1,7 @@
 class PassbookModels {
   final String savingsId;
   final String userSavingsId;
+  final String schemeId;
   final String schemeName;
   final String allocatedId;
   final String schemeType;
@@ -25,10 +26,28 @@ class PassbookModels {
   final double targetAchievedPercentage;
   final double remainingAmount;
   final String status;
+  final String statusLabel;
+  final int? schemeInstance;
+
+  /// Same number as [schemeInstance] ("Monthly Scheme N"), read from
+  /// whichever key the API sends (instanceNo / schemeInstance / instance).
+  final int? instanceNo;
+
+  /// Schemes level only: how many savings rows this scheme has.
+  final int schemeCount;
+
+  /// Backend flags on the instances level.
+  final bool canDeposit;
+  final bool paidThisMonth;
+  final bool canPayThisMonth;
+  final bool canClaim;
+  final bool isClosed;
+  final bool isClaimed;
 
   const PassbookModels({
     required this.savingsId,
     required this.userSavingsId,
+    required this.schemeId,
     required this.schemeName,
     required this.allocatedId,
     required this.schemeType,
@@ -53,6 +72,16 @@ class PassbookModels {
     required this.targetAchievedPercentage,
     required this.remainingAmount,
     required this.status,
+    this.statusLabel = '',
+    this.schemeInstance,
+    this.instanceNo,
+    this.schemeCount = 0,
+    this.canDeposit = false,
+    this.paidThisMonth = false,
+    this.canPayThisMonth = false,
+    this.canClaim = false,
+    this.isClosed = false,
+    this.isClaimed = false,
   });
 
   static double _toDouble(dynamic value) {
@@ -82,6 +111,7 @@ class PassbookModels {
     return PassbookModels(
       savingsId: json['savingsId']?.toString() ?? '',
       userSavingsId: json['userSavingsId']?.toString() ?? '',
+      schemeId: (json['schemeId'] ?? json['scheme_id'] ?? '').toString(),
       schemeName: json['schemeName']?.toString() ?? '',
       allocatedId: json['allocatedId']?.toString() ?? '',
       schemeType: json['schemeType']?.toString().toLowerCase() ?? '',
@@ -106,6 +136,26 @@ class PassbookModels {
       targetAchievedPercentage: _toDouble(json['targetAchievedPercentage']),
       remainingAmount: _toDouble(json['remainingAmount']),
       status: json['status']?.toString() ?? '',
+      statusLabel: json['statusLabel']?.toString() ?? '',
+      schemeInstance: _toNullableInt(
+        json['schemeInstance'] ??
+            json['scheme_instance'] ??
+            json['instance'] ??
+            json['instanceNo'],
+      ),
+      instanceNo: _toNullableInt(
+        json['instanceNo'] ??
+            json['schemeInstance'] ??
+            json['scheme_instance'] ??
+            json['instance'],
+      ),
+      schemeCount: _toInt(json['schemeCount']),
+      canDeposit: json['canDeposit'] == true,
+      paidThisMonth: json['paidThisMonth'] == true,
+      canPayThisMonth: json['canPayThisMonth'] == true,
+      canClaim: json['canClaim'] == true,
+      isClosed: json['isClosed'] == true,
+      isClaimed: json['isClaimed'] == true,
     );
   }
 }

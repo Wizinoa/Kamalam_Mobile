@@ -56,4 +56,36 @@ class SavingsApi {
       return [];
     }
   }
+
+  // ============================================================
+  // POST /api/v1/savings  { schemeId }
+  // Creates a UserSavings record. For monthly schemes this creates
+  // the next "Monthly Scheme N" immediately; `data._id` is the
+  // savingsId to send to POST /deposit/create. On HTTP errors the
+  // body still contains { success:false, message }.
+  // ============================================================
+  static Future<Map<String, dynamic>?> addScheme(
+    String schemeObjectId,
+  ) async {
+    try {
+      final token = await LocalStorage.getToken();
+      if (token == null) return null;
+
+      final response = await http.post(
+        Uri.parse("${AppEnv.baseUrl}/api/v1/savings"),
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer $token",
+        },
+        body: jsonEncode({"schemeId": schemeObjectId}),
+      );
+
+      final data = jsonDecode(response.body);
+      if (data is Map<String, dynamic>) return data;
+      return null;
+    } catch (e) {
+      print(e);
+      return null;
+    }
+  }
 }

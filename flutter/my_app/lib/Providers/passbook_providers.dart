@@ -6,6 +6,9 @@ class PassbookProviders extends ChangeNotifier {
   bool _isLoading = false;
   bool get isLoading => _isLoading;
 
+  /// Scheme products ("schemes" level) for all three types, merged.
+  /// Each row carries [PassbookModels.schemeCount] = number of the user's
+  /// savings rows (enrollments) in that scheme.
   List<PassbookModels> _schemes = [];
   List<PassbookModels> get schemes => _schemes;
 
@@ -14,13 +17,16 @@ class PassbookProviders extends ChangeNotifier {
     notifyListeners();
 
     try {
-      final response = await PassbookApi.fetchPassbook();
+      final results = await Future.wait([
+        PassbookApi.fetchPassbook(schemeType: 'daily'),
+        PassbookApi.fetchPassbook(schemeType: 'monthly'),
+        PassbookApi.fetchPassbook(schemeType: 'anytime'),
+      ]);
 
-      if (response != null) {
-        _schemes = response; // must be List
-      } else {
-        _schemes = [];
-      }
+      _schemes = [
+        for (final r in results)
+          if (r != null) ...r.data,
+      ];
     } catch (e) {
       debugPrint("Error: $e");
       _schemes = [];

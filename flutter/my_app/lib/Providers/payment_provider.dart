@@ -11,6 +11,8 @@ class PaymentProvider extends ChangeNotifier {
     required String amount,
     required String paymentMethod,
     required String schemeId,
+    int? schemeInstance,
+    String? savingsId,
   }) async {
     isLoading = true;
     notifyListeners();
@@ -19,9 +21,50 @@ class PaymentProvider extends ChangeNotifier {
       amount: amount,
       paymentMethod: paymentMethod,
       schemeId: schemeId,
+      schemeInstance: schemeInstance,
+      savingsId: savingsId,
     );
 
     final data = await PaymentApi.createPayment(model);
+
+    isLoading = false;
+    notifyListeners();
+
+    return data;
+  }
+
+  /// Monthly scheme JOIN -> POST /api/v1/monthly/join (new instance).
+  Future<Map<String, dynamic>?> joinMonthlyScheme({
+    required String schemeId,
+    required String amount,
+  }) async {
+    isLoading = true;
+    notifyListeners();
+
+    final data = await PaymentApi.joinMonthlyScheme(
+      schemeId: schemeId,
+      amount: amount,
+    );
+
+    isLoading = false;
+    notifyListeners();
+
+    return data;
+  }
+
+  /// Monthly scheme payment on an EXISTING instance ->
+  /// POST /api/v1/monthly/pay (userSavingsId = UserSavings _id).
+  Future<Map<String, dynamic>?> payMonthlyScheme({
+    required String userSavingsId,
+    required String amount,
+  }) async {
+    isLoading = true;
+    notifyListeners();
+
+    final data = await PaymentApi.payMonthlyScheme(
+      userSavingsId: userSavingsId,
+      amount: amount,
+    );
 
     isLoading = false;
     notifyListeners();
@@ -49,5 +92,43 @@ class PaymentProvider extends ChangeNotifier {
     notifyListeners();
 
     return data;
+  }
+
+  // ============================================================
+  // VERIFY + SYNC PENDING
+  // verify* returns HTTP status: 200 success, 202 not captured yet.
+  // ============================================================
+
+  Future<int?> verifyDepositPayment({
+    required String orderId,
+    required String paymentId,
+    required String signature,
+  }) {
+    return PaymentApi.verifyDepositPayment(
+      orderId: orderId,
+      paymentId: paymentId,
+      signature: signature,
+    );
+  }
+
+  Future<int?> verifyInstantPayment({
+    required String orderId,
+    required String paymentId,
+    required String signature,
+  }) {
+    return PaymentApi.verifyInstantPayment(
+      orderId: orderId,
+      paymentId: paymentId,
+      signature: signature,
+    );
+  }
+
+  /// Safety net: backend checks Razorpay for non-success payments and
+  /// credits anything that was captured while the app/webhook missed it.
+  Future<void> syncPendingPayments() async {
+    await Future.wait([
+      PaymentApi.syncPendingDeposits(),
+      PaymentApi.syncPendingInstantPurchases(),
+    ]);
   }
 }

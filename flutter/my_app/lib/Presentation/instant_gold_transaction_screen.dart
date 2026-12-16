@@ -3,6 +3,7 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:my_app/Presentation/instant_purchase_screen.dart';
 import 'package:my_app/Models/instant_transaction_models.dart';
 import 'package:my_app/Providers/instant_transactions_provider.dart';
+import 'package:my_app/Providers/payment_provider.dart';
 import 'package:my_app/Providers/user_provider.dart';
 import 'package:provider/provider.dart';
 import 'package:intl/intl.dart';
@@ -39,6 +40,8 @@ class _GoldTransactionScreenState extends State<GoldTransactionScreen> {
     super.initState();
     // Fetch all transactions and user data on first load
     WidgetsBinding.instance.addPostFrameCallback((_) async {
+      final paymentProvider = context.read<PaymentProvider>();
+
       // Fetch user data
       final userProvider = Provider.of<UserProvider>(context, listen: false);
       await userProvider.fetchUser();
@@ -51,6 +54,9 @@ class _GoldTransactionScreenState extends State<GoldTransactionScreen> {
         });
       }
       
+      // Safety net: sync captured-but-pending instant purchases first
+      await paymentProvider.syncPendingPayments();
+
       // Fetch transactions
       context.read<TransactionProvider>().fetchTransactions(filter: "");
     });

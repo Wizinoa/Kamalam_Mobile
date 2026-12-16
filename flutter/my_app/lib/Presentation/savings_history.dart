@@ -1,9 +1,20 @@
 import 'package:flutter/material.dart';
+import 'package:my_app/Api/savings_history_api.dart';
+import 'package:my_app/Models/savings_history_drilldown_models.dart';
 import 'package:my_app/Utils/passbook_invoice.dart';
-import 'package:provider/provider.dart';
-import 'package:my_app/Providers/savings_history_provider.dart';
 import 'package:intl/intl.dart';
 
+/// Savings History backed by the hierarchical savings history API:
+///   GET /savings/history                        -> types
+///   GET /savings/history?schemeType=...         -> schemes
+///   GET /savings/history?schemeType=...&schemeId=... -> instances
+/// Transactions are embedded inside each instance.
+///
+/// Flow (same for Daily / Monthly / Anytime):
+///   tab (Daily / Monthly / Anytime)
+///     -> scheme NAME buttons   (e.g. "Monthly Scheme", "Monthly Testing")
+///       -> instance chips      (e.g. "Monthly Scheme 1", "Monthly Scheme 2")
+///         -> transactions of the selected instance
 class SavingsHistory extends StatefulWidget {
   const SavingsHistory({super.key});
 
@@ -11,104 +22,200 @@ class SavingsHistory extends StatefulWidget {
   State<SavingsHistory> createState() => _SavingsHistoryState();
 }
 
+/// A scheme product plus the schemeType it was fetched with
+/// (the "schemes" level response does not repeat schemeType).
+class _SchemeEntry {
+  final HistoryScheme scheme;
+  final String schemeType; // 'daily' | 'monthly' | 'anytime'
+
+  const _SchemeEntry({required this.scheme, required this.schemeType});
+}
+
 class _SavingsHistoryState extends State<SavingsHistory> {
-  final PageController _pageController = PageController();
   int _currentIndex = 0; // 0 = Gold, 1 = Silver
-  int _frequencyIndex = 0; // 0 = All, 1 = Daily, 2 = Monthly, 3 = Anytime
+  int _frequencyIndex = 0; // 0 = Daily, 1 = Monthly, 2 = Anytime
 
   final List<String> _assetTypes = ['gold', 'silver'];
   final List<String> _assetLabels = ['Gold', 'Silver'];
-  final List<String> _frequencyLabels = ['All', 'Daily', 'Monthly', 'Anytime'];
+  final List<String> _frequencyLabels = ['Daily', 'Monthly', 'Anytime'];
+  static const List<String> _frequencyTypes = ['daily', 'monthly', 'anytime'];
 
   // ── colours ──
   static const Color _maroonMid = Color(0xFF2A0912);
   static const Color _maroonVivid = Color(0xFFE1094A);
 
+  // ── Level "schemes": all scheme products (both metals, all types) ──
+  List<_SchemeEntry> _allSchemes = [];
+  bool _schemesLoading = true;
+
+  // ── Level "instances": enrollments of the selected scheme ──
+  List<HistoryInstance> _instances = [];
+  bool _instancesLoading = false;
+  int _instanceIndex = 0;
+
+  // Index into _schemesForCurrentFilters (the tappable scheme buttons).
+  int _schemeIndex = 0;
+
+  // ============================================================
+  // DATA LOADING  (schemes -> instances)
+  // ============================================================
+
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      context.read<SavingsHistoryProvider>().fetchSavingsHistory('gold');
+    _loadSchemes();
+  }
+
+  /// Fetches the "schemes" level for all three types once; the metal and
+  /// frequency filters are applied client-side afterwards.
+  Future<void> _loadSchemes() async {
+    setState(() {
+      _schemesLoading = true;
+      _allSchemes = [];
+      _instances = [];
+      _schemeIndex = 0;
+      _instanceIndex = 0;
+    });
+
+    final results = await Future.wait([
+      SavingsHistoryApi.getDrilldown(schemeType: 'daily'),
+      SavingsHistoryApi.getDrilldown(schemeType: 'monthly'),
+      SavingsHistoryApi.getDrilldown(schemeType: 'anytime'),
+    ]);
+    if (!mounted) return;
+
+    final entries = <_SchemeEntry>[];
+    const types = ['daily', 'monthly', 'anytime'];
+    for (var i = 0; i < results.length; i++) {
+      final res = results[i];
+      if (res == null || res.level != 'schemes') continue;
+      for (final s in res.schemes) {
+        entries.add(_SchemeEntry(scheme: s, schemeType: types[i]));
+      }
+    }
+
+    setState(() {
+      _schemesLoading = false;
+      _allSchemes = entries;
+      _schemeIndex = 0;
+      _instanceIndex = 0;
+      // Default to the first frequency that actually has data.
+      for (var i = 0; i < _frequencyLabels.length; i++) {
+        if (_countFor(i) > 0) {
+          _frequencyIndex = i;
+          break;
+        }
+      }
+    });
+
+    _loadInstances();
+  }
+
+  /// Schemes of the selected metal + frequency tab.
+  List<_SchemeEntry> get _schemesForCurrentFilters {
+    final metal = _assetTypes[_currentIndex];
+    final type = _frequencyTypes[_frequencyIndex];
+    return _allSchemes.where((e) {
+      return e.scheme.assetType.toLowerCase() == metal &&
+          e.schemeType == type;
+    }).toList();
+  }
+
+  _SchemeEntry? get _selectedScheme {
+    final schemes = _schemesForCurrentFilters;
+    if (schemes.isEmpty) return null;
+    final i = _schemeIndex.clamp(0, schemes.length - 1).toInt();
+    return schemes[i];
+  }
+
+  HistoryInstance? get _selectedInstance {
+    if (_instances.isEmpty) return null;
+    final i = _instanceIndex.clamp(0, _instances.length - 1).toInt();
+    return _instances[i];
+  }
+
+  /// Level "instances": enrollments (+ embedded transactions) of the
+  /// selected scheme. Highest "Monthly Scheme N" first; rows without
+  /// instanceNo keep API order at the end.
+  Future<void> _loadInstances() async {
+    final scheme = _selectedScheme;
+    if (scheme == null) {
+      if (mounted) {
+        setState(() {
+          _instancesLoading = false;
+          _instances = [];
+          _instanceIndex = 0;
+        });
+      }
+      return;
+    }
+
+    setState(() {
+      _instancesLoading = true;
+      _instances = [];
+      _instanceIndex = 0;
+    });
+
+    final res = await SavingsHistoryApi.getDrilldown(
+      schemeType: scheme.schemeType,
+      schemeId: scheme.scheme.schemeId,
+    );
+    if (!mounted) return;
+
+    final instances = res?.instances ?? <HistoryInstance>[];
+    instances.sort((a, b) {
+      final an = a.instanceNo ?? -(1 << 30);
+      final bn = b.instanceNo ?? -(1 << 30);
+      if (an != bn) return bn.compareTo(an);
+      final ad = a.joinedAt;
+      final bd = b.joinedAt;
+      if (ad == null && bd == null) return 0;
+      if (ad == null) return 1;
+      if (bd == null) return -1;
+      return bd.compareTo(ad);
+    });
+
+    setState(() {
+      _instancesLoading = false;
+      _instances = instances;
+      _instanceIndex = 0;
     });
   }
 
-  @override
-  void dispose() {
-    _pageController.dispose();
-    super.dispose();
-  }
-
-  // Called when the card is swiped
-  void _onPageChanged(int index) {
+  void _selectMetal(int index) {
     if (index == _currentIndex) return;
     setState(() {
       _currentIndex = index;
-      _frequencyIndex = 0; // reset frequency filter on metal change
+      _schemeIndex = 0;
+      _instanceIndex = 0;
     });
-    context.read<SavingsHistoryProvider>().fetchSavingsHistory(
-      _assetTypes[index],
-    );
+    _loadInstances();
   }
 
-  // Called when the Gold / Silver tab is tapped
-  void _onMetalTabTap(int index) {
-    if (index == _currentIndex) return;
-    _pageController.animateToPage(
-      index,
-      duration: const Duration(milliseconds: 300),
-      curve: Curves.easeInOut,
-    ); // onPageChanged will do the fetch + setState
+  void _selectFrequency(int index) {
+    if (index == _frequencyIndex) return;
+    setState(() {
+      _frequencyIndex = index;
+      _schemeIndex = 0;
+      _instanceIndex = 0;
+    });
+    _loadInstances();
   }
 
-  // ── Detect Daily / Monthly / Anytime for a transaction ──
-  // 1 = Daily, 2 = Monthly, 3 = Anytime
-  // 👉 Replace this with your real field if your model has one.
-  int _frequencyOf(dynamic tx) {
-    String raw = '';
-    try {
-      raw = (tx.schemeType ?? '').toString();
-    } catch (_) {}
-    if (raw.isEmpty) {
-      try {
-        raw = (tx.frequency ?? '').toString();
-      } catch (_) {}
-    }
-    if (raw.isEmpty) {
-      final name = (tx.schemeName ?? '').toString();
-      final id = (tx.schemeId ?? '').toString();
-      raw = '$name $id';
-    }
-    final t = raw.toLowerCase();
-    if (t.contains('daily')) return 1;
-    if (t.contains('monthly')) return 2;
-    return 3;
+  void _selectScheme(int index) {
+    if (index == _schemeIndex) return;
+    setState(() => _schemeIndex = index);
+    _loadInstances();
   }
 
-  List<dynamic> _applyFilter(List<dynamic> all) {
-    if (_frequencyIndex == 0) return all;
-    return all.where((tx) => _frequencyOf(tx) == _frequencyIndex).toList();
+  void _selectInstance(int index) {
+    if (index == _instanceIndex) return;
+    setState(() => _instanceIndex = index);
   }
 
-  int _countFor(List<dynamic> all, int freqIndex) {
-    if (freqIndex == 0) return all.length;
-    return all.where((tx) => _frequencyOf(tx) == freqIndex).length;
-  }
-
-  // ── Only successful payments are counted in totals ──
-  bool _isSuccess(dynamic tx) =>
-      tx.paymentStatus.toString().toLowerCase() == 'success';
-
-  double _sumAmount(List<dynamic> list) => list
-      .where(_isSuccess)
-      .fold<double>(0.0, (sum, tx) => sum + (tx.amount as num).toDouble());
-
-  // grams after the 3% deduction (same as shown in each row)
-  double _sumGrams(List<dynamic> list) => list
-      .where(_isSuccess)
-      .fold<double>(
-        0.0,
-        (sum, tx) => sum + (tx.grams as num).toDouble() ,
-      );
+  // ============================================================
+  // HELPERS
+  // ============================================================
 
   String _formatDate(DateTime dt) =>
       DateFormat('dd MMM, hh:mm a').format(dt.toLocal());
@@ -117,33 +224,100 @@ class _SavingsHistoryState extends State<SavingsHistory> {
 
   String _formatWeight(double g) => '+${g.toStringAsFixed(4)}g';
 
+  /// Count shown on each frequency tab = number of schemes (enrollments)
+  /// of that type for the selected metal.
+  int _countFor(int freqIndex) {
+    final metal = _assetTypes[_currentIndex];
+    final type = _frequencyTypes[freqIndex];
+    var count = 0;
+    for (final e in _allSchemes) {
+      if (e.scheme.assetType.toLowerCase() != metal) continue;
+      if (e.schemeType != type) continue;
+      count += e.scheme.schemeCount > 0 ? e.scheme.schemeCount : 1;
+    }
+    return count;
+  }
+
+  // ============================================================
+  // SUMMARY VALUES (current scope: instance > scheme > filtered schemes)
+  // ============================================================
+
+  double get _scopeSaved {
+    final inst = _selectedInstance;
+    if (inst != null) return inst.totalSavedAmount;
+    final scheme = _selectedScheme;
+    if (scheme != null) return scheme.scheme.totalSavedAmount;
+    return _schemesForCurrentFilters.fold<double>(
+      0,
+      (sum, e) => sum + e.scheme.totalSavedAmount,
+    );
+  }
+
+  double get _scopeGold {
+    final inst = _selectedInstance;
+    if (inst != null) return inst.totalGold;
+    final scheme = _selectedScheme;
+    if (scheme != null) return scheme.scheme.totalGold;
+    return _schemesForCurrentFilters.fold<double>(
+      0,
+      (sum, e) => sum + e.scheme.totalGold,
+    );
+  }
+
+  String get _scopePill {
+    final inst = _selectedInstance;
+    if (inst != null) {
+      if (inst.schemeName.isNotEmpty) return inst.schemeName;
+      return inst.instanceNo != null ? 'Scheme ${inst.instanceNo}' : 'Savings';
+    }
+    final schemes = _schemesForCurrentFilters;
+    if (schemes.length == 1) return schemes.first.scheme.schemeName;
+    return '${schemes.length} Schemes';
+  }
+
   // ── trigger PDF for a transaction row ──
-  Future<void> _downloadReceipt(BuildContext context, dynamic tx) async {
+  Future<void> _downloadReceipt(
+    BuildContext context,
+    HistoryTransaction tx, {
+    HistoryInstance? inst,
+    _SchemeEntry? scheme,
+  }) async {
+    inst ??= _selectedInstance;
+    scheme ??= _selectedScheme;
     final double metalValue = tx.amount / 1.03;
     final double gst = tx.amount - metalValue;
-    final double ratePerGram = metalValue;
+    final double ratePerGram =
+        tx.goldRate ?? (tx.grams > 0 ? tx.amount / tx.grams : 0);
 
     await PassbookInvoice.generateReceipt(
       context: context,
-      customerName: tx.user.fullName.isNotEmpty ? tx.user.fullName : 'Customer',
-      phone: tx.user.mobile.isNotEmpty ? tx.user.mobile : '',
+      customerName: 'Customer',
+      phone: '',
       metalType: _assetTypes[_currentIndex],
       weight: tx.grams,
       ratePerGram: ratePerGram,
       metalValue: metalValue,
       gst: gst,
       totalAmount: tx.amount,
-      transactionId: tx.transactionId,
+      transactionId: tx.transactionId.isNotEmpty ? tx.transactionId : tx.id,
       paymentMethod: tx.paymentMethod,
-      paymentStatus: tx.paymentStatus,
-      createdAt: tx.createdAt,
-      schemeName: tx.schemeName.isNotEmpty ? tx.schemeName : '',
-      schemeId: tx.schemeId,
+      paymentStatus: 'success',
+      createdAt: tx.createdAt ?? DateTime.now(),
+      schemeName: inst?.schemeName ?? scheme?.scheme.schemeName ?? '',
+      schemeId: scheme?.scheme.schemeCode ?? '',
     );
   }
 
+  // ============================================================
+  // BUILD
+  // ============================================================
+
   @override
   Widget build(BuildContext context) {
+    final schemes = _schemesForCurrentFilters;
+    final hasNoData = _allSchemes.isEmpty;
+    final currentLabel = _assetLabels[_currentIndex];
+
     return Scaffold(
       backgroundColor: const Color(0xFFF8F6F6),
       body: Column(
@@ -188,250 +362,52 @@ class _SavingsHistoryState extends State<SavingsHistory> {
 
           // ── BODY ───────────────────────────────────────────────
           Expanded(
-            child: Consumer<SavingsHistoryProvider>(
-              builder: (context, provider, _) {
-                final summary = provider.summary;
-                final List<dynamic> allTransactions = provider.transactions;
-                final transactions = _applyFilter(allTransactions);
-                final isLoading = provider.isLoading;
-                final hasNoData = provider.hasNoData;
-                final currentLabel = _assetLabels[_currentIndex];
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(18, 16, 18, 20),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  // ── GOLD / SILVER TAB ─────────────────────
+                  _metalTabs(),
 
-                // ── Summary card values (change with frequency tab) ──
-                final bool isFiltered = _frequencyIndex != 0;
-                final String freqLabel = _frequencyLabels[_frequencyIndex];
+                  const SizedBox(height: 14),
 
-                String activeSaved = '₹0.00';
-                String activeAcc = '0.0000g';
-                String activePill = '0.0%';
+                  // ── SUMMARY CARD ──────────────────────────
+                  _summaryCard(currentLabel, hasNoData),
 
-                if (!hasNoData) {
-                  if (isFiltered) {
-                    // Daily / Monthly / Anytime → totals of filtered list
-                    activeSaved = _formatCurrency(_sumAmount(transactions));
-                    activeAcc =
-                        '${_sumGrams(transactions).toStringAsFixed(4)}g';
-                    activePill = freqLabel;
-                  } else if (summary != null) {
-                    // All → overall values from the summary
-                    activeSaved = _formatCurrency(summary.totalSavedAmount);
-                    activeAcc =
-                        '${(summary.totalGoldAccumulated ).toStringAsFixed(4)}g';
-                    activePill =
-                        '+${(summary.targetAchievedPercentage > 100 ? 100 : summary.targetAchievedPercentage).toStringAsFixed(0)}%';
-                  }
-                }
+                  const SizedBox(height: 20),
 
-                final String cardTitle = isFiltered
-                    ? '$freqLabel Saved Value'
-                    : 'Total Saved Value';
-                final String accPrefix = isFiltered ? freqLabel : 'Total';
-
-                return SingleChildScrollView(
-                  padding: const EdgeInsets.fromLTRB(18, 16, 18, 20),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      // ── GOLD / SILVER TAB ─────────────────────
-                      _metalTabs(),
-
-                      const SizedBox(height: 14),
-
-                      // ── SWIPEABLE SUMMARY CARD ────────────────
-                      SizedBox(
-                        height: 185,
-                        child: PageView.builder(
-                          controller: _pageController,
-                          itemCount: _assetLabels.length,
-                          onPageChanged: _onPageChanged,
-                          itemBuilder: (context, index) {
-                            final isActive = index == _currentIndex;
-                            final label = _assetLabels[index];
-
-                            return Container(
-                              margin: const EdgeInsets.symmetric(horizontal: 2),
-                              padding: const EdgeInsets.all(20),
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(20),
-                                gradient: const LinearGradient(
-                                  colors: [_maroonMid, _maroonVivid],
-                                  begin: Alignment.topLeft,
-                                  end: Alignment.bottomRight,
-                                ),
-                              ),
-                              child: isLoading && isActive
-                                  ? const Center(
-                                      child: CircularProgressIndicator(
-                                        color: Colors.white,
-                                      ),
-                                    )
-                                  : _summaryCardContent(
-                                      title: isActive
-                                          ? cardTitle
-                                          : 'Total Saved Value',
-                                      accLabel: isActive
-                                          ? '$accPrefix $label Accumulated'
-                                          : 'Total $label Accumulated',
-                                      savedAmount:
-                                          isActive ? activeSaved : '₹0.00',
-                                      accumulated:
-                                          isActive ? activeAcc : '0.0000g',
-                                      percentage:
-                                          isActive ? activePill : '0.0%',
-                                    ),
-                            );
-                          },
-                        ),
-                      ),
-
-                      // ── DOT INDICATORS ───────────────────────
-                      const SizedBox(height: 10),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: List.generate(_assetLabels.length, (i) {
-                          final on = i == _currentIndex;
-                          return AnimatedContainer(
-                            duration: const Duration(milliseconds: 300),
-                            margin: const EdgeInsets.symmetric(horizontal: 4),
-                            width: on ? 20 : 7,
-                            height: 7,
-                            decoration: BoxDecoration(
-                              color: on ? _maroonVivid : Colors.grey.shade300,
-                              borderRadius: BorderRadius.circular(4),
-                            ),
-                          );
-                        }),
-                      ),
-
-                      const SizedBox(height: 20),
-
-                      // ── SECTION TITLE ─────────────────────────
-                      AnimatedSwitcher(
-                        duration: const Duration(milliseconds: 250),
-                        child: Align(
-                          alignment: Alignment.centerLeft,
-                          child: Text(
-                            '$currentLabel Savings History',
-                            key: ValueKey(_currentIndex),
-                            style: const TextStyle(
-                              fontSize: 15,
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                        ),
-                      ),
-
-                      const SizedBox(height: 10),
-
-                      // ── PROGRESS CARD (overall target) ────────
-                      AnimatedSwitcher(
-                        duration: const Duration(milliseconds: 300),
-                        child: Container(
-                          key: ValueKey('progress_$_currentIndex'),
-                          margin: const EdgeInsets.only(bottom: 12),
-                          padding: const EdgeInsets.all(14),
-                          decoration: BoxDecoration(
-                            color: Colors.white,
-                            borderRadius: BorderRadius.circular(15),
-                            boxShadow: const [
-                              BoxShadow(color: Colors.black12, blurRadius: 5),
-                            ],
-                          ),
-                          child: Column(
-                            children: [
-                              Row(
-                                mainAxisAlignment:
-                                    MainAxisAlignment.spaceBetween,
-                                children: [
-                                  const Text(
-                                    'Target Achieved',
-                                    style: TextStyle(
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.w500,
-                                    ),
-                                  ),
-                                  Text(
-                                    !hasNoData && summary != null
-                                        ? '${(summary.targetAchievedPercentage > 100 ? 100 : summary.targetAchievedPercentage).toStringAsFixed(0)}% Completed'
-                                        : '0.00% Completed',
-                                    style: const TextStyle(
-                                      fontSize: 12,
-                                      color: Colors.green,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                              const SizedBox(height: 10),
-                              ClipRRect(
-                                borderRadius: BorderRadius.circular(10),
-                                child: LinearProgressIndicator(
-                                  value: !hasNoData && summary != null
-                                      ? (summary.targetAchievedPercentage / 100)
-                                            .clamp(0.0, 1.0)
-                                      : 0.0,
-                                  minHeight: 6,
-                                  backgroundColor: Colors.grey.shade300,
-                                  valueColor: const AlwaysStoppedAnimation(
-                                    Colors.green,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-
-                      const SizedBox(height: 14),
-
-                      const Text(
-                        'Transaction',
-                        style: TextStyle(
-                          fontSize: 16,
-                          color: Colors.grey,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-
-                      const SizedBox(height: 12),
-
-                      // ── ALL / DAILY / MONTHLY / ANYTIME TABS ──
-                      _frequencyTabs(allTransactions),
-
-                      const SizedBox(height: 16),
-
-                      // ── TRANSACTION LIST ──────────────────────
-                      AnimatedSwitcher(
-                        duration: const Duration(milliseconds: 300),
-                        child: isLoading
-                            ? const Padding(
-                                padding: EdgeInsets.symmetric(vertical: 40),
-                                child: Center(
-                                  child: CircularProgressIndicator(
-                                    color: Color(0xFFE1094A),
-                                  ),
-                                ),
-                              )
-                            : hasNoData || allTransactions.isEmpty
-                            ? _emptyState(currentLabel)
-                            : transactions.isEmpty
-                            ? _emptyFilterState(currentLabel, freqLabel)
-                            : Column(
-                                key: ValueKey(
-                                  'list_${_currentIndex}_${_frequencyIndex}_${transactions.length}',
-                                ),
-                                children: transactions.map((tx) {
-                                  return GestureDetector(
-                                    onTap: () => _downloadReceipt(context, tx),
-                                    child: _transactionCard(context, tx),
-                                  );
-                                }).toList(),
-                              ),
-                      ),
-                    ],
+                  // ── SECTION TITLE ─────────────────────────
+                  Text(
+                    '$currentLabel Savings History',
+                    style: const TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.bold,
+                    ),
                   ),
-                );
-              },
+
+                  const SizedBox(height: 10),
+
+                  // ── DAILY / MONTHLY / ANYTIME TABS ────────
+                  _frequencyTabs(),
+
+                  const SizedBox(height: 14),
+
+                  // ── SCHEME NAME BUTTONS (tap a scheme -> its data) ──
+                  // Monthly tab: "Monthly Scheme", "Monthly Testing", ...
+                  _schemeButtons(schemes),
+
+                  const SizedBox(height: 10),
+
+                  // ── INSTANCE CHIPS ("Monthly Scheme 1 / 2 / 3" ...) ──
+                  _instanceChips(),
+
+                  const SizedBox(height: 10),
+
+                  // ── TRANSACTION LIST ──────────────────────
+                  _transactionList(hasNoData, currentLabel),
+                ],
+              ),
             ),
           ),
         ],
@@ -453,7 +429,7 @@ class _SavingsHistoryState extends State<SavingsHistory> {
           final selected = i == _currentIndex;
           return Expanded(
             child: GestureDetector(
-              onTap: () => _onMetalTabTap(i),
+              onTap: () => _selectMetal(i),
               child: AnimatedContainer(
                 duration: const Duration(milliseconds: 250),
                 padding: const EdgeInsets.symmetric(vertical: 10),
@@ -496,16 +472,44 @@ class _SavingsHistoryState extends State<SavingsHistory> {
     );
   }
 
-  // ── All / Daily / Monthly / Anytime chips ───────────────────
-  Widget _frequencyTabs(List<dynamic> all) {
+  // ── Summary card (totals of the current scope) ──────────────
+  Widget _summaryCard(String metalLabel, bool hasNoData) {
+    final saved = hasNoData ? 0.0 : _scopeSaved;
+    final gold = hasNoData ? 0.0 : _scopeGold;
+    final pill = hasNoData ? '0.0%' : _scopePill;
+    final title = '${_frequencyLabels[_frequencyIndex]} Saved Value';
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(20),
+        gradient: const LinearGradient(
+          colors: [_maroonMid, _maroonVivid],
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+        ),
+      ),
+      child: _summaryCardContent(
+        title: title,
+        accLabel: 'Total $metalLabel Accumulated',
+        savedAmount: _formatCurrency(saved),
+        accumulated: '${gold.toStringAsFixed(4)}g',
+        percentage: pill,
+      ),
+    );
+  }
+
+  // ── Daily / Monthly / Anytime chips ─────────────────────────
+  Widget _frequencyTabs() {
     return SingleChildScrollView(
       scrollDirection: Axis.horizontal,
       child: Row(
         children: List.generate(_frequencyLabels.length, (i) {
           final selected = i == _frequencyIndex;
-          final count = _countFor(all, i);
+          final count = _countFor(i);
           return GestureDetector(
-            onTap: () => setState(() => _frequencyIndex = i),
+            onTap: () => _selectFrequency(i),
             child: AnimatedContainer(
               duration: const Duration(milliseconds: 250),
               margin: const EdgeInsets.only(right: 10),
@@ -552,6 +556,289 @@ class _SavingsHistoryState extends State<SavingsHistory> {
           );
         }),
       ),
+    );
+  }
+
+  // ── Scheme NAME buttons: tap one -> its instances + transactions ──
+  Widget _schemeButtons(List<_SchemeEntry> schemes) {
+    if (_schemesLoading) {
+      return const Center(child: CircularProgressIndicator());
+    }
+
+    if (schemes.isEmpty) {
+      return const Padding(
+        padding: EdgeInsets.all(12),
+        child: Text('No schemes found'),
+      );
+    }
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        const spacing = 8.0;
+        const columns = 2;
+
+        final buttonWidth = (constraints.maxWidth - spacing) / columns;
+
+        return Wrap(
+          spacing: spacing,
+          runSpacing: 10,
+          children: List.generate(schemes.length, (i) {
+            final entry = schemes[i];
+            final on = i == _schemeIndex;
+
+            final label = entry.scheme.schemeName.isNotEmpty
+                ? entry.scheme.schemeName
+                : entry.scheme.schemeCode;
+
+            return GestureDetector(
+              onTap: () => _selectScheme(i),
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 180),
+                width: buttonWidth,
+                alignment: Alignment.center,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 11,
+                ),
+                decoration: BoxDecoration(
+                  color: on ? _maroonMid : Colors.white,
+                  borderRadius: BorderRadius.circular(20),
+                  border: Border.all(
+                    color: on ? _maroonMid : Colors.grey.shade300,
+                  ),
+                ),
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: on ? Colors.white : Colors.grey.shade700,
+                  ),
+                ),
+              ),
+            );
+          }),
+        );
+      },
+    );
+  }
+
+  // ── Instance chips ("Monthly Scheme 1 / 2 / 3" ...) ──────────
+  // Shown for the selected scheme. Monthly always shows them (even with a
+  // single instance); Daily / Anytime only when there is more than one.
+  Widget _instanceChips() {
+    final isMonthly = _frequencyTypes[_frequencyIndex] == 'monthly';
+
+    if (_instancesLoading) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 8),
+        child: Center(child: CircularProgressIndicator()),
+      );
+    }
+    if (_instances.isEmpty || (!isMonthly && _instances.length <= 1)) {
+      return const SizedBox.shrink();
+    }
+
+    return SizedBox(
+      height: 34,
+      child: ListView.separated(
+        scrollDirection: Axis.horizontal,
+        physics: const BouncingScrollPhysics(),
+        itemCount: _instances.length,
+        separatorBuilder: (_, __) => const SizedBox(width: 8),
+        itemBuilder: (context, i) {
+          final inst = _instances[i];
+          final on = i == _instanceIndex;
+          final label = inst.schemeName.isNotEmpty
+              ? inst.schemeName
+              : 'Scheme ${inst.instanceNo ?? i + 1}';
+
+          return GestureDetector(
+            onTap: () => _selectInstance(i),
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 180),
+              alignment: Alignment.center,
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              decoration: BoxDecoration(
+                color: on ? _maroonVivid : Colors.white,
+                borderRadius: BorderRadius.circular(20),
+                border: Border.all(
+                  color: on ? _maroonVivid : Colors.grey.shade300,
+                ),
+              ),
+              child: Text(
+                label,
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                  color: on ? Colors.white : Colors.grey.shade700,
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  // ── Selected instance summary card ──────────────────────────
+  Widget _instanceCard() {
+    if (_instancesLoading) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 16),
+        child: Center(child: CircularProgressIndicator()),
+      );
+    }
+
+    final inst = _selectedInstance;
+    if (inst == null) return const SizedBox.shrink();
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(15),
+        boxShadow: const [BoxShadow(color: Colors.black12, blurRadius: 5)],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  inst.schemeName.isNotEmpty ? inst.schemeName : 'Savings',
+                  style: const TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              if (inst.statusLabel.isNotEmpty)
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 3,
+                  ),
+                  decoration: BoxDecoration(
+                    color: inst.status.toLowerCase() == 'active'
+                        ? Colors.green.shade50
+                        : Colors.red.shade50,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: inst.status.toLowerCase() == 'active'
+                          ? Colors.green.shade200
+                          : Colors.red.shade200,
+                    ),
+                  ),
+                  child: Text(
+                    inst.statusLabel,
+                    style: TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.w600,
+                      color: inst.status.toLowerCase() == 'active'
+                          ? Colors.green
+                          : Colors.red,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: _kv('Total Saved', _formatCurrency(inst.totalSavedAmount)),
+              ),
+              Expanded(
+                child: _kv(
+                  'Weight Saved',
+                  '${inst.totalGold.toStringAsFixed(4)}g',
+                  right: true,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(
+                child: _kv(
+                  'Joined',
+                  inst.joinedAt != null
+                      ? DateFormat('dd MMM yyyy').format(inst.joinedAt!)
+                      : '-',
+                ),
+              ),
+              Expanded(
+                child: _kv(
+                  'Maturity',
+                  inst.maturityDate != null
+                      ? DateFormat('dd MMM yyyy').format(inst.maturityDate!)
+                      : '-',
+                  right: true,
+                ),
+              ),
+            ],
+          ),
+          if (inst.savingsId.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Text(
+              'ID: ${inst.savingsId}',
+              style: TextStyle(fontSize: 10, color: Colors.grey.shade500),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _kv(String k, String v, {bool right = false}) {
+    return Column(
+      crossAxisAlignment:
+          right ? CrossAxisAlignment.end : CrossAxisAlignment.start,
+      children: [
+        Text(
+          k,
+          style: TextStyle(fontSize: 10, color: Colors.grey.shade500),
+        ),
+        const SizedBox(height: 2),
+        Text(
+          v,
+          style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+        ),
+      ],
+    );
+  }
+
+  // ── Transaction list (embedded in the selected instance) ─────
+  Widget _transactionList(bool hasNoData, String label) {
+    if (_schemesLoading) {
+      return const Center(child: CircularProgressIndicator());
+    }
+
+    final inst = _selectedInstance;
+    final txns = inst?.transactions ?? const <HistoryTransaction>[];
+
+    if (inst == null || txns.isEmpty) {
+      if (hasNoData) return _emptyState(label);
+      if (_instancesLoading) {
+        return const SizedBox.shrink(); // the chips row shows the spinner
+      }
+      return _emptyFilterState(label);
+    }
+
+    return Column(
+      children: txns.map((tx) {
+        return GestureDetector(
+          onTap: () => _downloadReceipt(context, tx),
+          child: _transactionCard(tx),
+        );
+      }).toList(),
     );
   }
 
@@ -631,9 +918,23 @@ class _SavingsHistoryState extends State<SavingsHistory> {
   }
 
   // ── Single transaction row card ──────────────────────────────
-  Widget _transactionCard(BuildContext context, dynamic tx) {
-    final isSuccess = tx.paymentStatus.toLowerCase() == 'success';
-    final freq = _frequencyLabels[_frequencyOf(tx)];
+  Widget _transactionCard(
+    HistoryTransaction tx, {
+    HistoryInstance? inst,
+    _SchemeEntry? scheme,
+  }) {
+    inst ??= _selectedInstance;
+    scheme ??= _selectedScheme;
+    final schemeType = scheme?.schemeType ?? '';
+
+    // Monthly transactions show which "Monthly Scheme N" they belong to.
+    final typeIndex = _frequencyTypes.indexOf(schemeType);
+    final freq = schemeType == 'monthly'
+        ? (inst?.schemeName.isNotEmpty == true ? inst!.schemeName : 'Monthly')
+        : (typeIndex >= 0 ? _frequencyLabels[typeIndex] : '');
+
+    final purity = scheme?.scheme.purity ?? '';
+    final productName = scheme?.scheme.schemeName ?? '';
 
     return Container(
       margin: const EdgeInsets.only(bottom: 12),
@@ -680,21 +981,24 @@ class _SavingsHistoryState extends State<SavingsHistory> {
                       ),
                     ),
                     const SizedBox(width: 6),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 6,
-                        vertical: 2,
-                      ),
-                      decoration: BoxDecoration(
-                        color: _maroonVivid.withOpacity(0.08),
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: Text(
-                        freq,
-                        style: const TextStyle(
-                          fontSize: 9,
-                          fontWeight: FontWeight.w600,
-                          color: _maroonVivid,
+                    Flexible(
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: _maroonVivid.withValues(alpha: 0.08),
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Text(
+                          freq,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 9,
+                            fontWeight: FontWeight.w600,
+                            color: _maroonVivid,
+                          ),
                         ),
                       ),
                     ),
@@ -702,7 +1006,7 @@ class _SavingsHistoryState extends State<SavingsHistory> {
                 ),
                 const SizedBox(height: 3),
                 Text(
-                  _formatDate(tx.createdAt),
+                  tx.createdAt != null ? _formatDate(tx.createdAt!) : '-',
                   style: const TextStyle(fontSize: 11, color: Colors.grey),
                 ),
                 const SizedBox(height: 2),
@@ -714,10 +1018,13 @@ class _SavingsHistoryState extends State<SavingsHistory> {
                     fontWeight: FontWeight.w600,
                   ),
                 ),
-                if (tx.schemeName.isNotEmpty) ...[
+                if (purity.isNotEmpty || productName.isNotEmpty) ...[
                   const SizedBox(height: 2),
                   Text(
-                    tx.schemeName,
+                    [
+                      if (productName.isNotEmpty) productName,
+                      if (purity.isNotEmpty) purity.toUpperCase(),
+                    ].join(' · '),
                     style: TextStyle(fontSize: 10, color: Colors.grey.shade500),
                   ),
                 ],
@@ -743,23 +1050,16 @@ class _SavingsHistoryState extends State<SavingsHistory> {
                   vertical: 4,
                 ),
                 decoration: BoxDecoration(
-                  color: isSuccess ? Colors.green.shade50 : Colors.red.shade50,
+                  color: Colors.green.shade50,
                   borderRadius: BorderRadius.circular(10),
-                  border: Border.all(
-                    color: isSuccess
-                        ? Colors.green.shade200
-                        : Colors.red.shade200,
-                  ),
+                  border: Border.all(color: Colors.green.shade200),
                 ),
-                child: Text(
-                  tx.paymentStatus.isNotEmpty
-                      ? tx.paymentStatus[0].toUpperCase() +
-                            tx.paymentStatus.substring(1).toLowerCase()
-                      : '',
+                child: const Text(
+                  'Success',
                   style: TextStyle(
                     fontSize: 10,
                     fontWeight: FontWeight.w600,
-                    color: isSuccess ? Colors.green : Colors.red,
+                    color: Colors.green,
                   ),
                 ),
               ),
@@ -801,9 +1101,10 @@ class _SavingsHistoryState extends State<SavingsHistory> {
   }
 
   // ── Empty state (filter has no matches) ──────────────────────
-  Widget _emptyFilterState(String metal, String freq) {
+  Widget _emptyFilterState(String metal) {
+    final freq = _frequencyLabels[_frequencyIndex];
     return Padding(
-      key: ValueKey('empty_${_currentIndex}_$_frequencyIndex'),
+      key: ValueKey('empty_${_currentIndex}_${_frequencyIndex}_$_schemeIndex'),
       padding: const EdgeInsets.symmetric(vertical: 40),
       child: Center(
         child: Column(
