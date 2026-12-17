@@ -535,7 +535,7 @@ class _PassbookScreenState extends State<PassbookScreen> {
 
                 // ── JOIN FILTER: "1st time joined" / "2nd time joined" ──
                 _buildJoinTabs(),
-                const SizedBox(height: 16),
+                const SizedBox(height: 10),
 
                 // ── LEVEL 2: scheme cards carousel ──
                 _buildSchemeCarousel(),
@@ -959,7 +959,7 @@ class _PassbookScreenState extends State<PassbookScreen> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         SizedBox(
-          height: 36,
+          height: 1,
           child: ListView.separated(
             scrollDirection: Axis.horizontal,
             physics: const BouncingScrollPhysics(),
@@ -969,15 +969,15 @@ class _PassbookScreenState extends State<PassbookScreen> {
           ),
         ),
         if (history.isNotEmpty) ...[
-          const SizedBox(height: 10),
+          const SizedBox(height: 1),
           Padding(
-            padding: const EdgeInsets.only(left: 2, bottom: 2),
+            padding: const EdgeInsets.only(left: 2),
             child: Text(
               'History',
               style: p(11, FontWeight.w600, const Color(0xFF80869A)),
             ),
           ),
-          const SizedBox(height: 6),
+          const SizedBox(height: 4),
           SizedBox(
             height: 36,
             child: ListView.separated(
@@ -1152,12 +1152,127 @@ class _PassbookScreenState extends State<PassbookScreen> {
           ),
           // Remaining time
 
+          // Instance-level scheme status (closed / claimed / claim info)
+          // straight from the passbook row.
+          ..._instanceStatusSection(p, data),
+
           // Scheme completion status echoed on the receipts payload
           // (admin completed / closed / claim info).
           ..._schemeStatusSection(p),
         ],
       ),
     );
+  }
+
+  /// Scheme status straight from the passbook instance row: status
+  /// chip plus claim details (claimMessage / claimInfo). Hidden for
+  /// plain active rows with nothing to report.
+  List<Widget> _instanceStatusSection(
+    TextStyle Function(double, FontWeight, Color) p,
+    PassbookModels data,
+  ) {
+    final status = data.status.toLowerCase();
+    final hasClaimInfo = data.claimInfo != null;
+    final noteworthy = data.isClosed ||
+        data.isClaimed ||
+        data.canClaim ||
+        data.claimMessage.isNotEmpty ||
+        hasClaimInfo ||
+        (status.isNotEmpty && status != 'active');
+    if (!noteworthy) return const [];
+
+    final label = data.statusLabel.isNotEmpty ? data.statusLabel : data.status;
+    final st = status.isEmpty ? 'active' : status;
+    final color = st == 'active' || st == 'completed'
+        ? const Color(0xFF168348)
+        : const Color(0xFFC62828);
+
+    Widget row(String k, String v, {Color? vColor}) => Padding(
+          padding: const EdgeInsets.only(top: 6),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: Text(k, style: p(12, FontWeight.w400, const Color(0xFF7A7A7A))),
+              ),
+              Flexible(
+                child: Text(
+                  v,
+                  textAlign: TextAlign.right,
+                  style: p(12, FontWeight.w600, vColor ?? const Color(0xFF2D2D2D)),
+                ),
+              ),
+            ],
+          ),
+        );
+
+    final ci = data.claimInfo;
+
+    return [
+      const SizedBox(height: 14),
+      Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: const Color(0xFFF7F7F7),
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: const Color(0xFFE6E6E6)),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Text('Scheme Status', style: p(12, FontWeight.w600, const Color(0xFF2D2D2D))),
+                const Spacer(),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: color.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: color.withValues(alpha: 0.4)),
+                  ),
+                  child: Text(
+                    label.isEmpty ? 'Active' : label,
+                    style: p(11, FontWeight.w700, color),
+                  ),
+                ),
+              ],
+            ),
+            if (data.claimMessage.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Text(
+                  data.claimMessage,
+                  style: p(12, FontWeight.w500, const Color(0xFF7A7A7A)),
+                ),
+              ),
+            if (ci != null) ...[
+              if (ci.claimedGrams > 0)
+                row('Claimed Grams', ci.claimedGrams.toStringAsFixed(4)),
+              if (ci.bonusGrams > 0)
+                row('Bonus Grams', ci.bonusGrams.toStringAsFixed(4)),
+              if (ci.claimedAmount > 0)
+                row('Claimed Amount', '₹${ci.claimedAmount.toStringAsFixed(2)}'),
+              if (ci.claimedAt != null)
+                row(
+                  'Claimed On',
+                  DateFormat('dd MMM yyyy').format(ci.claimedAt!.toLocal()),
+                ),
+              if (ci.reason.isNotEmpty) row('Reason', ci.reason),
+            ],
+            if (data.canClaim && !data.isClaimed)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Text(
+                  'Claim Available',
+                  style: p(12, FontWeight.w700, const Color(0xFF00A651)),
+                ),
+              ),
+          ],
+        ),
+      ),
+    ];
   }
 
   /// Scheme completion block from the receipts payload: the top-level

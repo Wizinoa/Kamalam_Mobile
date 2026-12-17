@@ -478,18 +478,18 @@ class _SavingsHistoryState extends State<SavingsHistory> {
                   if (_frequencyTypes[_frequencyIndex] == 'monthly')
                     _joinTabsRow(),
 
-                  const SizedBox(height: 14),
+                  const SizedBox(height: 10),
 
                   // ── SCHEME NAME BUTTONS (tap a scheme -> its data) ──
                   // Monthly tab: "Monthly Scheme", "Monthly Testing", ...
                   _schemeButtons(schemes),
 
-                  const SizedBox(height: 10),
+                  const SizedBox(height: 8),
 
                   // ── INSTANCE CHIPS ("Monthly Scheme 1 / 2 / 3" ...) ──
                   _instanceChips(),
 
-                  const SizedBox(height: 10),
+                  const SizedBox(height: 8),
 
                   // ── TRANSACTION LIST ──────────────────────
                   _transactionList(hasNoData, currentLabel),
@@ -858,7 +858,7 @@ class _SavingsHistoryState extends State<SavingsHistory> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         SizedBox(
-          height: 34,
+          height: 30,
           child: ListView.separated(
             scrollDirection: Axis.horizontal,
             physics: const BouncingScrollPhysics(),
@@ -877,9 +877,9 @@ class _SavingsHistoryState extends State<SavingsHistory> {
               color: Colors.grey.shade500,
             ),
           ),
-          const SizedBox(height: 6),
+          const SizedBox(height: 4),
           SizedBox(
-            height: 34,
+            height: 30,
             child: ListView.separated(
               scrollDirection: Axis.horizontal,
               physics: const BouncingScrollPhysics(),
