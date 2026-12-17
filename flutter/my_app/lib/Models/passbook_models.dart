@@ -1,3 +1,5 @@
+import 'package:my_app/Models/savings_common_models.dart';
+
 class PassbookModels {
   final String savingsId;
   final String userSavingsId;
@@ -43,6 +45,18 @@ class PassbookModels {
   final bool canClaim;
   final bool isClosed;
   final bool isClaimed;
+  final String claimMessage;
+  final SavingsClaimInfo? claimInfo;
+
+  // ── join / cycle fields (new savings API) ──
+  /// 1 = first time joined, 2 = second time, ...
+  final int joinNo;
+  final String joinLabel;
+  final int cycleNo;
+  final String cycleLabel;
+
+  /// True for the latest cycle; false = previous cycle (history).
+  final bool isCurrentCycle;
 
   const PassbookModels({
     required this.savingsId,
@@ -82,6 +96,13 @@ class PassbookModels {
     this.canClaim = false,
     this.isClosed = false,
     this.isClaimed = false,
+    this.claimMessage = '',
+    this.claimInfo,
+    this.joinNo = 0,
+    this.joinLabel = '',
+    this.cycleNo = 0,
+    this.cycleLabel = '',
+    this.isCurrentCycle = true,
   });
 
   static double _toDouble(dynamic value) {
@@ -156,6 +177,14 @@ class PassbookModels {
       canClaim: json['canClaim'] == true,
       isClosed: json['isClosed'] == true,
       isClaimed: json['isClaimed'] == true,
+      claimMessage: (json['claimMessage'] ?? '').toString(),
+      claimInfo: SavingsClaimInfo.maybeFrom(json['claimInfo']),
+      joinNo: _toInt(json['joinNo']),
+      joinLabel: (json['joinLabel'] ?? '').toString(),
+      cycleNo: _toInt(json['cycleNo']),
+      cycleLabel: (json['cycleLabel'] ?? json['joinLabel'] ?? '')
+          .toString(),
+      isCurrentCycle: json['isCurrentCycle'] != false,
     );
   }
 }

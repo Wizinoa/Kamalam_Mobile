@@ -7,53 +7,114 @@ import 'package:my_app/Utils/local_storage.dart';
 
 class SavingsApi {
 
-  static Future<List<SavingsSummaryModel>>
-      getSavingsSummary() async {
-
+  /// GET /api/v1/savings/summary
+  /// Optional filters:
+  ///   join   = 1 | 2 | ...  -> only that "Nth time joined" records
+  ///   status = active | completed | closed | cancelled
+  /// `joinTabs` in the response always counts ALL joins (unfiltered).
+  static Future<SavingsSummaryResponse?> getSavingsSummary({
+    int? join,
+    String? status,
+  }) async {
     try {
+      final token = await LocalStorage.getToken();
+      if (token == null) return null;
 
-      final token =
-          await LocalStorage.getToken();
+      final params = <String, String>{
+        if (join != null) 'join': '$join',
+        if (status != null && status.isNotEmpty) 'status': status,
+      };
 
       final url = Uri.parse(
         "${AppEnv.baseUrl}/api/v1/savings/summary",
-      );
+      ).replace(queryParameters: params.isEmpty ? null : params);
 
       final response = await http.get(
         url,
         headers: {
-          "Content-Type":
-              "application/json",
-
-          "Authorization":
-              "Bearer $token",
+          "Content-Type": "application/json",
+          "Authorization": "Bearer $token",
         },
       );
 
-      final data =
-          jsonDecode(response.body);
-
-      if (response.statusCode == 200) {
-
-        final List<dynamic> list =
-            data["data"];
-
-        return list
-            .map(
-              (e) =>
-                  SavingsSummaryModel
-                      .fromJson(e),
-            )
-            .toList();
+      final data = jsonDecode(response.body);
+      if (response.statusCode == 200 && data is Map<String, dynamic>) {
+        return SavingsSummaryResponse.fromJson(data);
       }
 
-      return [];
-
+      print("Savings Summary Failed: ${response.statusCode} $data");
+      return null;
     } catch (e) {
+      print("Savings Summary Error: $e");
+      return null;
+    }
+  }
 
-      print(e);
+  /// GET /api/v1/savings/:savingsId/details
+  /// [savingsId] is the display code (e.g. "SAV000021").
+  /// Unknown id -> 404 { success:false, message:"Savings not found" }.
+  static Future<SavingsDetailsModel?> getSavingsDetails(
+    String savingsId,
+  ) async {
+    try {
+      final token = await LocalStorage.getToken();
+      if (token == null) return null;
 
-      return [];
+      final response = await http.get(
+        Uri.parse("${AppEnv.baseUrl}/api/v1/savings/$savingsId/details"),
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer $token",
+        },
+      );
+
+      final data = jsonDecode(response.body);
+      if (response.statusCode == 200 &&
+          data is Map<String, dynamic> &&
+          data['data'] is Map<String, dynamic>) {
+        return SavingsDetailsModel.fromJson(
+          Map<String, dynamic>.from(data['data']),
+        );
+      }
+
+      print("Savings Details Failed: ${response.statusCode} $data");
+      return null;
+    } catch (e) {
+      print("Savings Details Error: $e");
+      return null;
+    }
+  }
+
+  /// GET /api/v1/savings/:savingsId/monthly-payments
+  /// Monthly schemes only — a daily id returns
+  /// 400 { success:false, message:"Not a monthly scheme" }.
+  static Future<MonthlyPaymentsData?> getMonthlyPayments(
+    String savingsId,
+  ) async {
+    try {
+      final token = await LocalStorage.getToken();
+      if (token == null) return null;
+
+      final response = await http.get(
+        Uri.parse(
+          "${AppEnv.baseUrl}/api/v1/savings/$savingsId/monthly-payments",
+        ),
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer $token",
+        },
+      );
+
+      final data = jsonDecode(response.body);
+      if (response.statusCode == 200 && data is Map<String, dynamic>) {
+        return MonthlyPaymentsData.fromJson(data);
+      }
+
+      print("Monthly Payments Failed: ${response.statusCode} $data");
+      return null;
+    } catch (e) {
+      print("Monthly Payments Error: $e");
+      return null;
     }
   }
 

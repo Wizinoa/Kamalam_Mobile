@@ -28,7 +28,15 @@ class ReceiptModel {
   final String? schemeDisplayName;
   final int? instanceNo;
 
-  // Scheme completion fields echoed on each receipt row.
+  // New receipts payload fields.
+  final num? ratePerGram;
+  final DateTime? rateDate;
+  final num? bonusGrams;
+  final int? joinNo;
+  final String? joinLabel;
+  final String? cycleKey;
+
+  // Scheme completion fields echoed on each receipt row / scheme object.
   final String? schemeStatus;
   final String? schemeStatusLabel;
   final bool? canDeposit;
@@ -59,6 +67,12 @@ class ReceiptModel {
     this.paymentStatus,
     this.schemeDisplayName,
     this.instanceNo,
+    this.ratePerGram,
+    this.rateDate,
+    this.bonusGrams,
+    this.joinNo,
+    this.joinLabel,
+    this.cycleKey,
     this.schemeStatus,
     this.schemeStatusLabel,
     this.canDeposit,
@@ -71,6 +85,12 @@ class ReceiptModel {
     if (value == null) return 0;
     if (value is num) return value.toDouble();
     return double.tryParse(value.toString()) ?? 0;
+  }
+
+  static num? _toNum(dynamic value) {
+    if (value == null) return null;
+    if (value is num) return value;
+    return num.tryParse(value.toString());
   }
 
   factory ReceiptModel.fromJson(Map<String, dynamic> json) {
@@ -89,29 +109,38 @@ class ReceiptModel {
       grams: _toDouble(json['grams']),
       status: json['status']?.toString() ?? '',
       createdAt: rawCreatedAt == null
-          ? null
+          ? (json['rateDate'] == null
+              ? null
+              : DateTime.tryParse(json['rateDate'].toString()))
           : DateTime.tryParse(rawCreatedAt.toString()),
       transactionId: json['transactionId']?.toString() ?? '',
-      purity: scheme['purity']?.toString(),
-      schemeName: scheme['name']?.toString(),
-      schemeType: scheme['schema_type']?.toString(),
-      assetType: scheme['assetType']?.toString(),
+      purity: scheme['purity']?.toString() ?? json['purity']?.toString(),
+      schemeName: scheme['name']?.toString() ??
+          json['schemeDisplayName']?.toString(),
+      schemeType: scheme['schema_type']?.toString() ??
+          json['schemeType']?.toString(),
+      assetType: scheme['assetType']?.toString() ??
+          json['assetType']?.toString(),
       schemeCode: scheme['schemeId']?.toString(),
       goldRate: json['goldRate']?.toString(),
       txnNo: json['txnNo'] is num ? (json['txnNo'] as num).toInt() : null,
-      discountPercentage: json['discountPercentage'] is num
-          ? json['discountPercentage'] as num
-          : null,
-      discountAmount: json['discountAmount'] is num
-          ? json['discountAmount'] as num
-          : null,
-      gstAmount: json['gstAmount'] is num ? json['gstAmount'] as num : null,
+      discountPercentage: _toNum(json['discountPercentage']),
+      discountAmount: _toNum(json['discountAmount']),
+      gstAmount: _toNum(json['gstAmount']),
       paymentMethod: json['paymentMethod']?.toString(),
       paymentStatus: json['paymentStatus']?.toString(),
       schemeDisplayName: json['schemeDisplayName']?.toString(),
       instanceNo: json['instanceNo'] is num
           ? (json['instanceNo'] as num).toInt()
           : null,
+      ratePerGram: _toNum(json['ratePerGram']),
+      rateDate: json['rateDate'] == null
+          ? null
+          : DateTime.tryParse(json['rateDate'].toString()),
+      bonusGrams: _toNum(json['bonusGrams']),
+      joinNo: json['joinNo'] is num ? (json['joinNo'] as num).toInt() : null,
+      joinLabel: json['joinLabel']?.toString(),
+      cycleKey: json['cycleKey']?.toString(),
       schemeStatus: json['schemeStatus']?.toString(),
       schemeStatusLabel: json['schemeStatusLabel']?.toString(),
       canDeposit: json['canDeposit'] is bool ? json['canDeposit'] as bool : null,
@@ -122,4 +151,71 @@ class ReceiptModel {
       claimMessage: json['claimMessage']?.toString(),
     );
   }
+}
+
+/// Scheme-level block of GET /api/v1/savings/:id/receipts.
+/// Carries the completion / claim state once for the whole list.
+class ReceiptSchemeInfo {
+  final int? joinNo;
+  final String? joinLabel;
+  final String? schemeStatus;
+  final String? schemeStatusLabel;
+  final bool? canDeposit;
+  final dynamic completedBy;
+  final DateTime? completedAt;
+  final String? completionReason;
+  final bool? canClaim;
+  final bool? isClosed;
+  final bool? isClaimed;
+  final String? claimMessage;
+  final dynamic claimInfo;
+
+  const ReceiptSchemeInfo({
+    this.joinNo,
+    this.joinLabel,
+    this.schemeStatus,
+    this.schemeStatusLabel,
+    this.canDeposit,
+    this.completedBy,
+    this.completedAt,
+    this.completionReason,
+    this.canClaim,
+    this.isClosed,
+    this.isClaimed,
+    this.claimMessage,
+    this.claimInfo,
+  });
+
+  factory ReceiptSchemeInfo.fromJson(Map<String, dynamic> json) {
+    return ReceiptSchemeInfo(
+      joinNo: json['joinNo'] is num ? (json['joinNo'] as num).toInt() : null,
+      joinLabel: json['joinLabel']?.toString(),
+      schemeStatus: json['schemeStatus']?.toString(),
+      schemeStatusLabel: json['schemeStatusLabel']?.toString(),
+      canDeposit: json['canDeposit'] is bool ? json['canDeposit'] as bool : null,
+      completedBy: json['completedBy'],
+      completedAt: json['completedAt'] == null
+          ? null
+          : DateTime.tryParse(json['completedAt'].toString()),
+      completionReason: json['completionReason']?.toString(),
+      canClaim: json['canClaim'] is bool ? json['canClaim'] as bool : null,
+      isClosed: json['isClosed'] is bool ? json['isClosed'] as bool : null,
+      isClaimed: json['isClaimed'] is bool ? json['isClaimed'] as bool : null,
+      claimMessage: json['claimMessage']?.toString(),
+      claimInfo: json['claimInfo'],
+    );
+  }
+}
+
+/// Whole response of GET /api/v1/savings/:savingsId/receipts.
+class ReceiptsResult {
+  final double totalDiscount;
+  final ReceiptSchemeInfo? scheme;
+  final List<ReceiptModel> receipts;
+
+  const ReceiptsResult({
+    required this.totalDiscount,
+    required this.scheme,
+    required this.receipts,
+  });
 }

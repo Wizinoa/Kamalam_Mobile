@@ -2,8 +2,10 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
+import 'package:my_app/Models/savings_models.dart';
 import 'package:my_app/Models/scheme_models.dart';
 import 'package:my_app/Providers/passbook_providers.dart';
+import 'package:my_app/Providers/savings_details_provider.dart';
 import 'package:my_app/Providers/scheme_provider.dart';
 import 'package:provider/provider.dart';
 
@@ -133,8 +135,7 @@ class _MonthlySchemeFormScreenState
 
       setState(() {
         _selected = pick;
-        _instance = widget.preselectedInstance ??
-            (pick == null ? null : _nextInstanceFor(pick));
+        _instance = _instanceFor(pick);
       });
     });
   }
@@ -178,15 +179,78 @@ class _MonthlySchemeFormScreenState
     }
   }
 
+  /// "Monthly Scheme N" rows of /savings/summary that belong to [s]
+  /// (same matching the home card uses: scheme ids, then base name).
+  List<SavingsSummaryModel> _summaryRowsOf(SchemeModel s) {
+    try {
+      final savings =
+          Provider.of<SavingsProvider>(context, listen: false)
+              .savingsList;
+      if (savings.isEmpty) return const [];
+
+      final ids = <String>{
+        s.id.trim(),
+        s.schemeCode.trim(),
+      }..remove('');
+      final metal = s.assetType.toLowerCase();
+      String baseName(String n) =>
+          n.trim().toLowerCase().replaceAll(RegExp(r'\s+\d+$'), '');
+      final schemeBase = baseName(s.name);
+
+      return savings.where((item) {
+        if (item.assetType.toLowerCase() != metal) return false;
+        final type = item.schemeType.toLowerCase();
+        final looksMonthly =
+            type == 'monthly' ||
+            (type.isEmpty &&
+                item.schemeName.toLowerCase().contains('monthly'));
+        if (!looksMonthly) return false;
+
+        final rowIds = <String>{
+          item.schemeId.trim(),
+          item.schemeObjectId.trim(),
+        }..remove('');
+        if (rowIds.any(ids.contains)) return true;
+        return schemeBase.isNotEmpty &&
+            baseName(item.schemeName) == schemeBase;
+      }).toList();
+    } catch (_) {
+      return const [];
+    }
+  }
+
   int _nextInstanceFor(SchemeModel s) {
+    // Same source/numbering as the home card's "Monthly Scheme N"
+    // button: highest instanceNo across ALL summary rows (every join
+    // cycle), +1. Falls back to the passbook enrollment count.
+    final rows = _summaryRowsOf(s);
+    if (rows.isNotEmpty) {
+      var maxNo = 0;
+      for (final r in rows) {
+        final n = r.instanceNo ?? 0;
+        if (n > maxNo) maxNo = n;
+      }
+      return maxNo + 1;
+    }
     return _monthlyEnrollmentCount(s) + 1;
+  }
+
+  /// Instance number for [s]: the home card's preselected number when
+  /// it is the same scheme, otherwise computed from the savings rows.
+  int? _instanceFor(SchemeModel? s) {
+    if (s == null) return null;
+    if (widget.preselectedInstance != null &&
+        widget.preselectedSchemeId != null &&
+        s.id.toString() == widget.preselectedSchemeId) {
+      return widget.preselectedInstance;
+    }
+    return _nextInstanceFor(s);
   }
 
   void _onSchemeSelected(SchemeModel s) {
     setState(() {
       _selected = s;
-      _instance = widget.preselectedInstance ??
-          _nextInstanceFor(s);
+      _instance = _instanceFor(s);
       _error = null;
     });
   }
@@ -203,9 +267,13 @@ class _MonthlySchemeFormScreenState
 
     final existingCount = _monthlyEnrollmentCount(scheme);
 
+    // An "existing payment" reuses an already-created instance number;
+    // the next-new number (count + 1) is a fresh enrollment.
     final isExistingPayment =
         widget.preselectedInstance != null &&
-        widget.preselectedInstance == _instance;
+        widget.preselectedInstance == _instance &&
+        _instance != null &&
+        _instance! <= existingCount;
 
     if (!isExistingPayment &&
         existingCount >= _maxMonthlySchemes) {

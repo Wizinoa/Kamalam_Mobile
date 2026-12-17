@@ -4,8 +4,11 @@ import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:intl/intl.dart';
 import 'package:my_app/Api/passbook_api.dart';
+import 'package:my_app/Api/savings_details_api.dart';
 import 'package:my_app/Models/passbook_models.dart';
 import 'package:my_app/Models/receipt_models.dart';
+import 'package:my_app/Models/savings_common_models.dart';
+import 'package:my_app/Models/savings_models.dart';
 import 'package:my_app/Models/scheme_models.dart';
 import 'package:my_app/Presentation/home_screen.dart';
 import 'package:my_app/Presentation/monthly_scheme_form_screen.dart';
@@ -45,8 +48,24 @@ class _PassbookScreenState extends State<PassbookScreen> {
 
   // ── Level 3: instances (enrollments) of the selected scheme ──
   List<PassbookModels> _instances = [];
+
+  /// Latest-cycle rows (isCurrentCycle) — shown as the main chips.
+  List<PassbookModels> _currentCycle = [];
+
+  /// Previous cycles / closed records — shown under "History".
+  List<PassbookModels> _historyInstances = [];
   bool _instancesLoading = false;
   int _instanceIndex = 0;
+
+  // ── Join filter ("1st time joined" / "2nd time joined" / ...) ──
+  // Counts come from `joinTabs` — always the UNFILTERED counts.
+  List<SavingsJoinTab> _joinTabs = [];
+  // Join filter — MONTHLY only; defaults to the 1st join.
+  int? _selectedJoin = 1;
+
+  // ── Monthly payment schedule of the selected monthly instance ──
+  MonthlyPaymentsData? _monthlyPayments;
+  bool _monthlyPaymentsLoading = false;
 
   // ---------------------------------------------------------------------------
   // TRANSACTION TABLE COLUMN WIDTHS
@@ -95,6 +114,8 @@ class _PassbookScreenState extends State<PassbookScreen> {
   Future<void> _loadTypes() async {
     setState(() => _typesLoading = true);
 
+    // Types level has no schemeType — join filter is monthly-only and
+    // is applied from the schemes/instances calls instead.
     final res = await PassbookApi.fetchPassbook();
     if (!mounted) return;
 
@@ -123,20 +144,34 @@ class _PassbookScreenState extends State<PassbookScreen> {
       _schemesLoading = true;
       _schemes = [];
       _instances = [];
+      _currentCycle = [];
+      _historyInstances = [];
       _schemeCardPage = 0;
       _instanceIndex = 0;
       _showRewards = false;
+      _monthlyPayments = null;
     });
     _clearHistory();
 
+    // Join filter applies to MONTHLY schemes only.
+    final join =
+        _selectedSchemeType == 'monthly' ? _selectedJoin : null;
+
     final res = await PassbookApi.fetchPassbook(
       schemeType: _selectedSchemeType,
+      join: join,
     );
     if (!mounted) return;
 
     setState(() {
       _schemesLoading = false;
       _schemes = res?.data ?? const [];
+      // joinTabs are monthly-scoped — ignore other types' counts.
+      if (_selectedSchemeType == 'monthly' &&
+          res != null &&
+          res.joinTabs.isNotEmpty) {
+        _joinTabs = res.joinTabs;
+      }
     });
 
     await _loadInstances();
@@ -151,7 +186,10 @@ class _PassbookScreenState extends State<PassbookScreen> {
         setState(() {
           _instancesLoading = false;
           _instances = [];
+          _currentCycle = [];
+          _historyInstances = [];
           _instanceIndex = 0;
+          _monthlyPayments = null;
         });
       }
       _clearHistory();
@@ -164,34 +202,55 @@ class _PassbookScreenState extends State<PassbookScreen> {
     setState(() {
       _instancesLoading = true;
       _instances = [];
+      _currentCycle = [];
+      _historyInstances = [];
       _instanceIndex = 0;
       _showRewards = false;
+      _monthlyPayments = null;
     });
     _clearHistory();
 
     final res = await PassbookApi.fetchPassbook(
       schemeType: _selectedSchemeType,
       schemeId: scheme.schemeId,
+      join: _selectedSchemeType == 'monthly' ? _selectedJoin : null,
     );
     if (!mounted) return;
 
-    final instances = res?.data ?? <PassbookModels>[];
-    instances.sort((a, b) {
-      final an = a.instanceNo ?? -(1 << 30);
-      final bn = b.instanceNo ?? -(1 << 30);
-      if (an != bn) return bn.compareTo(an);
-      final ad = a.dateOfJoining;
-      final bd = b.dateOfJoining;
-      if (ad == null && bd == null) return 0;
-      if (ad == null) return 1;
-      if (bd == null) return -1;
-      return bd.compareTo(ad);
-    });
+    List<PassbookModels> sortInstances(List<PassbookModels> list) {
+      final copy = List<PassbookModels>.from(list);
+      copy.sort((a, b) {
+        final an = a.instanceNo ?? -(1 << 30);
+        final bn = b.instanceNo ?? -(1 << 30);
+        if (an != bn) return bn.compareTo(an);
+        final ad = a.dateOfJoining;
+        final bd = b.dateOfJoining;
+        if (ad == null && bd == null) return 0;
+        if (ad == null) return 1;
+        if (bd == null) return -1;
+        return bd.compareTo(ad);
+      });
+      return copy;
+    }
+
+    // Level "instances": `currentCycle` = latest enrollments,
+    // `history` = previous cycles / closed records.
+    final current = sortInstances(res?.currentCycle ?? const []);
+    final history = sortInstances(res?.history ?? const []);
+    final instances = [...current, ...history];
 
     setState(() {
       _instancesLoading = false;
       _instances = instances;
+      _currentCycle = current;
+      _historyInstances = history;
       _instanceIndex = 0;
+      // joinTabs are monthly-scoped — ignore other types' counts.
+      if (_selectedSchemeType == 'monthly' &&
+          res != null &&
+          res.joinTabs.isNotEmpty) {
+        _joinTabs = res.joinTabs;
+      }
     });
 
     _fetchHistoryFor(_selectedInstance);
@@ -200,6 +259,14 @@ class _PassbookScreenState extends State<PassbookScreen> {
   void _selectSchemeType(String type) {
     if (_selectedSchemeType == type) return;
     setState(() => _selectedSchemeType = type);
+    _loadSchemes();
+  }
+
+  /// Join filter chips ("All" / "1st time joined" / "2nd time joined" ...).
+  /// Counts come from `joinTabs` and are never filtered themselves.
+  void _selectJoin(int? joinNo) {
+    if (_selectedJoin == joinNo) return;
+    setState(() => _selectedJoin = joinNo);
     _loadSchemes();
   }
 
@@ -224,22 +291,58 @@ class _PassbookScreenState extends State<PassbookScreen> {
     Provider.of<RewardProvider>(context, listen: false).clear();
   }
 
-  /// Receipts + rewards of one enrollment. Passbook `savingsId` is the
-  /// UserSavings document id used by /savings/{id}/receipts|rewards.
+  /// The id used by /savings/:id/receipts|rewards|details|
+  /// monthly-payments. Passbook rows carry the UserSavings Mongo id in
+  /// `savingsId` and the "SAV..." display code in `userSavingsId`;
+  /// the savings endpoints take the display code.
+  String _savingsRouteId(PassbookModels inst) {
+    if (inst.userSavingsId.isNotEmpty) return inst.userSavingsId;
+    return inst.savingsId;
+  }
+
+  /// Receipts + rewards of one enrollment, plus the monthly payment
+  /// schedule when the instance belongs to a monthly scheme.
   Future<void> _fetchHistoryFor(PassbookModels? inst) async {
+    if (!mounted) return;
     _clearHistory();
-    if (inst == null || inst.savingsId.isEmpty) return;
+    setState(() {
+      _monthlyPayments = null;
+      _monthlyPaymentsLoading = false;
+    });
+    if (inst == null) return;
+    final routeId = _savingsRouteId(inst);
+    if (routeId.isEmpty) return;
+
+    final isMonthly =
+        inst.schemeType.toLowerCase() == 'monthly' ||
+        _selectedSchemeType == 'monthly';
 
     await Future.wait([
       Provider.of<ReceiptsProvider>(
         context,
         listen: false,
-      ).fetchReceipts(inst.savingsId),
+      ).fetchReceipts(routeId),
       Provider.of<RewardProvider>(
         context,
         listen: false,
-      ).fetchRewards(inst.savingsId),
+      ).fetchRewards(routeId),
+      if (isMonthly) _fetchMonthlyPayments(routeId),
     ]);
+  }
+
+  /// GET /savings/:id/monthly-payments — monthly schemes only.
+  Future<void> _fetchMonthlyPayments(String savingsId) async {
+    setState(() => _monthlyPaymentsLoading = true);
+    try {
+      final data = await SavingsApi.getMonthlyPayments(savingsId);
+      if (!mounted) return;
+      setState(() {
+        _monthlyPayments = data;
+        _monthlyPaymentsLoading = false;
+      });
+    } catch (_) {
+      if (mounted) setState(() => _monthlyPaymentsLoading = false);
+    }
   }
 
   // ============================================================
@@ -428,6 +531,10 @@ class _PassbookScreenState extends State<PassbookScreen> {
               children: [
                 // ── LEVEL 1: Daily / Monthly / Anytime tabs ──
                 _buildSchemeTypeTabs(),
+                const SizedBox(height: 10),
+
+                // ── JOIN FILTER: "1st time joined" / "2nd time joined" ──
+                _buildJoinTabs(),
                 const SizedBox(height: 16),
 
                 // ── LEVEL 2: scheme cards carousel ──
@@ -440,6 +547,10 @@ class _PassbookScreenState extends State<PassbookScreen> {
 
                 // ── Selected instance detail ──
                 _buildInstanceCard(),
+                const SizedBox(height: 12),
+
+                // ── Monthly payment schedule (monthly schemes only) ──
+                _buildMonthlyPayments(),
                 const SizedBox(height: 12),
 
                 // ── Target achieved (selected instance) ──
@@ -598,6 +709,92 @@ class _PassbookScreenState extends State<PassbookScreen> {
   }
 
   // ============================================================
+  // JOIN FILTER TABS  ("All" / joinTabs from the API)
+  // Counts are always the UNFILTERED ones — the API computes them
+  // before the `join` filter is applied.
+  // ============================================================
+
+  Widget _buildJoinTabs() {
+    // Join filter is MONTHLY only — joins exist per scheme cycle and
+    // only monthly schemes are paid.
+    if (_selectedSchemeType != 'monthly' || _joinTabs.isEmpty) {
+      return const SizedBox.shrink();
+    }
+
+    // Only the per-join chips (1st / 2nd time joined) — no "All".
+    final tabs = <({int? joinNo, String label, int count})>[
+      for (final t in _joinTabs)
+        (joinNo: t.joinNo == 0 ? null : t.joinNo, label: t.joinLabel, count: t.count),
+    ];
+
+    return SizedBox(
+      height: 34,
+      child: ListView.separated(
+        scrollDirection: Axis.horizontal,
+        physics: const BouncingScrollPhysics(),
+        itemCount: tabs.length,
+        separatorBuilder: (_, __) => const SizedBox(width: 8),
+        itemBuilder: (context, i) {
+          final tab = tabs[i];
+          final on = _selectedJoin == tab.joinNo;
+          return GestureDetector(
+            onTap: () => _selectJoin(tab.joinNo),
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 180),
+              alignment: Alignment.center,
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              decoration: BoxDecoration(
+                gradient: on
+                    ? const LinearGradient(
+                        colors: [Color(0xFF3A0013), Color(0xFFD1004C)],
+                      )
+                    : null,
+                color: on ? null : Colors.white,
+                borderRadius: BorderRadius.circular(20),
+                border: Border.all(
+                  color: on ? Colors.transparent : const Color(0xFFE2E2E2),
+                ),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    tab.label.isEmpty ? 'Join ${tab.joinNo}' : tab.label,
+                    style: p(
+                      11,
+                      FontWeight.w600,
+                      on ? Colors.white : const Color(0xFF555555),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 1,
+                    ),
+                    decoration: BoxDecoration(
+                      color: on ? Colors.white24 : const Color(0xFFEEEEEE),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      '${tab.count}',
+                      style: p(
+                        10,
+                        FontWeight.w700,
+                        on ? Colors.white : const Color(0xFF888888),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  // ============================================================
   // LEVEL 2 — SCHEME BUTTONS
   // ============================================================
 
@@ -631,8 +828,12 @@ class _PassbookScreenState extends State<PassbookScreen> {
 
 
   /// Scheme products as tappable text buttons — tap one to load its
-  /// instances below.
+  /// instances below. Hidden when only one scheme exists.
   Widget _buildSchemeButtons() {
+    if (_schemes.length <= 1) {
+      return const SizedBox.shrink();
+    }
+
     return SizedBox(
       width: double.infinity,
       child: Wrap(
@@ -693,56 +894,103 @@ class _PassbookScreenState extends State<PassbookScreen> {
   // ============================================================
 
   /// Chips like "Monthly Scheme 1 / 2 / 3" — one per enrollment of the
-  /// selected scheme. Hidden when there is only one instance.
+  /// selected scheme. Current-cycle enrollments come first; previous
+  /// cycles / closed records are grouped under a "History" label.
+  /// Hidden when there is only one instance in total.
   Widget _buildInstanceChips() {
-    if (_instancesLoading || _instances.length <= 1) {
+    // Hide only when there is a single current-cycle instance and no
+    // history at all (same rule as before, plus the history case).
+    if (_instancesLoading ||
+        (_currentCycle.length <= 1 && _historyInstances.isEmpty)) {
       return const SizedBox.shrink();
     }
 
-    return SizedBox(
-      height: 36,
-      child: ListView.separated(
-        scrollDirection: Axis.horizontal,
-        physics: const BouncingScrollPhysics(),
-        itemCount: _instances.length,
-        separatorBuilder: (_, __) => const SizedBox(width: 8),
-        itemBuilder: (context, i) {
-          final inst = _instances[i];
-          final on = i == _instanceIndex;
-          final label = inst.schemeName.isNotEmpty
-              ? inst.schemeName
-              : 'Scheme ${inst.instanceNo ?? i + 1}';
+    Widget chip(PassbookModels inst, int index, {bool isHistory = false}) {
+      final on = index == _instanceIndex;
+      var label = inst.schemeName.isNotEmpty
+          ? inst.schemeName
+          : 'Scheme ${inst.instanceNo ?? index + 1}';
+      // History chips also carry the join label so previous cycles are
+      // distinguishable from the current ones.
+      if (isHistory && inst.joinLabel.isNotEmpty) {
+        label = '$label · ${inst.joinLabel}';
+      }
 
-          return GestureDetector(
-            onTap: () => _selectInstance(i),
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 180),
-              alignment: Alignment.center,
-              padding: const EdgeInsets.symmetric(horizontal: 14),
-              decoration: BoxDecoration(
-                gradient: on
-                    ? const LinearGradient(
-                        colors: [Color(0xFF3A0013), Color(0xFFD1004C)],
-                      )
-                    : null,
-                color: on ? null : Colors.white,
-                borderRadius: BorderRadius.circular(20),
-                border: Border.all(
-                  color: on ? Colors.transparent : const Color(0xFFE2E2E2),
-                ),
-              ),
-              child: Text(
-                label,
-                style: p(
-                  11,
-                  FontWeight.w600,
-                  on ? Colors.white : const Color(0xFF555555),
-                ),
-              ),
+      return GestureDetector(
+        onTap: () => _selectInstance(index),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
+          alignment: Alignment.center,
+          padding: const EdgeInsets.symmetric(horizontal: 14),
+          decoration: BoxDecoration(
+            gradient: on && !isHistory
+                ? const LinearGradient(
+                    colors: [Color(0xFF3A0013), Color(0xFFD1004C)],
+                  )
+                : null,
+            color: on
+                ? (isHistory ? const Color(0xFF8A8A8A) : null)
+                : Colors.white,
+            borderRadius: BorderRadius.circular(20),
+            border: Border.all(
+              color: on
+                  ? Colors.transparent
+                  : (isHistory
+                        ? const Color(0xFFD8D8D8)
+                        : const Color(0xFFE2E2E2)),
             ),
-          );
-        },
-      ),
+          ),
+          child: Text(
+            label,
+            style: p(
+              11,
+              FontWeight.w600,
+              on ? Colors.white : const Color(0xFF555555),
+            ),
+          ),
+        ),
+      );
+    }
+
+    final current = _currentCycle;
+    final history = _historyInstances;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SizedBox(
+          height: 36,
+          child: ListView.separated(
+            scrollDirection: Axis.horizontal,
+            physics: const BouncingScrollPhysics(),
+            itemCount: current.length,
+            separatorBuilder: (_, __) => const SizedBox(width: 8),
+            itemBuilder: (context, i) => chip(current[i], i),
+          ),
+        ),
+        if (history.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          Padding(
+            padding: const EdgeInsets.only(left: 2, bottom: 2),
+            child: Text(
+              'History',
+              style: p(11, FontWeight.w600, const Color(0xFF80869A)),
+            ),
+          ),
+          const SizedBox(height: 6),
+          SizedBox(
+            height: 36,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              physics: const BouncingScrollPhysics(),
+              itemCount: history.length,
+              separatorBuilder: (_, __) => const SizedBox(width: 8),
+              itemBuilder: (context, j) =>
+                  chip(history[j], current.length + j, isHistory: true),
+            ),
+          ),
+        ],
+      ],
     );
   }
 
@@ -771,15 +1019,6 @@ class _PassbookScreenState extends State<PassbookScreen> {
     TextStyle Function(double, FontWeight, Color) p,
     PassbookModels data,
   ) {
-    final isMonthly = _selectedSchemeType == 'monthly';
-    final statusText = data.statusLabel.isNotEmpty
-        ? data.statusLabel
-        : data.status;
-    final s = data.status.toLowerCase();
-    final statusColor = s == 'active' || s == 'completed'
-        ? const Color(0xFF168348)
-        : const Color(0xFFC62828);
-
     return Container(
       margin: const EdgeInsets.symmetric(horizontal: 2),
       width: double.infinity,
@@ -913,37 +1152,6 @@ class _PassbookScreenState extends State<PassbookScreen> {
           ),
           // Remaining time
 
-          // Status at the bottom — Active (green) / Completed / Closed.
-          if (statusText.isNotEmpty) ...[
-            const SizedBox(height: 14),
-            Row(
-              children: [
-                Text(
-                  'Status',
-                  style: p(12, FontWeight.w400, const Color(0xFF7A7A7A)),
-                ),
-                const Spacer(),
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 5,
-                  ),
-                  decoration: BoxDecoration(
-                    color: statusColor.withValues(alpha: 0.12),
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(
-                      color: statusColor.withValues(alpha: 0.4),
-                    ),
-                  ),
-                  child: Text(
-                    statusText,
-                    style: p(12, FontWeight.w700, statusColor),
-                  ),
-                ),
-              ],
-            ),
-          ],
-
           // Scheme completion status echoed on the receipts payload
           // (admin completed / closed / claim info).
           ..._schemeStatusSection(p),
@@ -952,27 +1160,46 @@ class _PassbookScreenState extends State<PassbookScreen> {
     );
   }
 
-  /// Scheme completion block from the receipts payload: schemeStatus /
-  /// schemeStatusLabel / completedAt / completionReason / claimMessage.
-  /// Shown under the instance card's Status row when present.
+  /// Scheme completion block from the receipts payload: the top-level
+  /// `scheme` object (schemeStatus / completedAt / completionReason /
+  /// claimMessage), with row-level echoes as fallback. Shown under the
+  /// instance card's Status row when present.
   List<Widget> _schemeStatusSection(
     TextStyle Function(double, FontWeight, Color) p,
   ) {
+    final provider = context.read<ReceiptsProvider>();
+    final info = provider.scheme;
+
+    // Fall back to per-row echoes for older payloads.
     ReceiptModel? rs;
-    for (final r in context.read<ReceiptsProvider>().receipts) {
+    for (final r in provider.receipts) {
       if ((r.schemeStatusLabel ?? r.schemeStatus ?? '').isNotEmpty) {
         rs = r;
         break;
       }
     }
-    if (rs == null) return const [];
 
-    final label = (rs.schemeStatusLabel ?? rs.schemeStatus ?? '')
+    final label = (info?.schemeStatusLabel ??
+            info?.schemeStatus ??
+            rs?.schemeStatusLabel ??
+            rs?.schemeStatus ??
+            '')
         .toString();
-    final st = (rs.schemeStatus ?? '').toLowerCase();
+    if (label.isEmpty) return const [];
+
+    final st = (info?.schemeStatus ?? rs?.schemeStatus ?? '')
+        .toString()
+        .toLowerCase();
     final color = st == 'completed' || st == 'active'
         ? const Color(0xFF168348)
         : const Color(0xFFC62828);
+
+    final completedAt = info?.completedAt ?? rs?.completedAt;
+    final completionReason =
+        (info?.completionReason ?? rs?.completionReason ?? '').toString();
+    final canDeposit = info?.canDeposit ?? rs?.canDeposit;
+    final claimMessage =
+        (info?.claimMessage ?? rs?.claimMessage ?? '').toString();
 
     Widget row(String k, String v, {Color? vColor}) => Padding(
           padding: const EdgeInsets.symmetric(vertical: 3),
@@ -1029,22 +1256,22 @@ class _PassbookScreenState extends State<PassbookScreen> {
                 ),
               ],
             ),
-            if (rs.completedAt != null)
+            if (completedAt != null)
               row(
                 'Completed On',
                 DateFormat('dd MMM yyyy, hh:mm a').format(
-                  rs.completedAt!.toLocal(),
+                  completedAt.toLocal(),
                 ),
               ),
-            if ((rs.completionReason ?? '').isNotEmpty)
-              row('Reason', rs.completionReason!),
-            if (rs.canDeposit == false)
+            if (completionReason.isNotEmpty)
+              row('Reason', completionReason),
+            if (canDeposit == false)
               row('Deposits', 'Closed', vColor: const Color(0xFFC62828)),
-            if ((rs.claimMessage ?? '').isNotEmpty)
+            if (claimMessage.isNotEmpty)
               Padding(
                 padding: const EdgeInsets.only(top: 6),
                 child: Text(
-                  rs.claimMessage!,
+                  claimMessage,
                   textAlign: TextAlign.center,
                   style: p(11, FontWeight.w500, Colors.grey.shade600),
                 ),
@@ -1053,6 +1280,99 @@ class _PassbookScreenState extends State<PassbookScreen> {
         ),
       ),
     ];
+  }
+
+  // ============================================================
+  // MONTHLY PAYMENTS  (GET /savings/:id/monthly-payments)
+  // ============================================================
+
+  /// Compact month-by-month schedule of the selected monthly instance:
+  /// paid / due / missed chips from /savings/:id/monthly-payments.
+  Widget _buildMonthlyPayments() {
+    if (_monthlyPaymentsLoading) {
+      return const SizedBox(
+        height: 60,
+        child: Center(child: CircularProgressIndicator()),
+      );
+    }
+
+    final mp = _monthlyPayments;
+    if (mp == null || mp.months.isEmpty) return const SizedBox.shrink();
+
+    Color statusColor(String s) {
+      switch (s.toLowerCase()) {
+        case 'paid':
+          return const Color(0xFF168348);
+        case 'missed':
+          return const Color(0xFFC62828);
+        default:
+          return const Color(0xFFB26A00);
+      }
+    }
+
+    return Container(
+      margin: const EdgeInsets.symmetric(horizontal: 2),
+      width: double.infinity,
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Text(
+                'Monthly Payments',
+                style: p(12, FontWeight.w600, const Color(0xFF2D2D2D)),
+              ),
+              const Spacer(),
+              Text(
+                '${mp.paidCount}/${mp.totalMonths} paid'
+                '${mp.missedCount > 0 ? ' · ${mp.missedCount} missed' : ''}',
+                style: p(10, FontWeight.w500, const Color(0xFF7A7A7A)),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: mp.months.map((m) {
+              final color = statusColor(m.status);
+              final label = m.status.isEmpty
+                  ? 'M${m.monthNo}'
+                  : '${m.status[0].toUpperCase()}${m.status.substring(1)}';
+              return Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 6,
+                ),
+                decoration: BoxDecoration(
+                  color: color.withValues(alpha: 0.1),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: color.withValues(alpha: 0.35)),
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      'M${m.monthNo}',
+                      style: p(9, FontWeight.w600, Colors.grey.shade600),
+                    ),
+                    Text(
+                      label,
+                      style: p(10, FontWeight.w700, color),
+                    ),
+                  ],
+                ),
+              );
+            }).toList(),
+          ),
+        ],
+      ),
+    );
   }
 
   // ============================================================
@@ -1294,7 +1614,9 @@ class _PassbookScreenState extends State<PassbookScreen> {
         ? '-'
         : t.purity!.toUpperCase();
 
-    final rateText = t.goldRate != null ? '₹${t.goldRate!}' : '-';
+    final rateText = t.goldRate != null
+        ? '₹${t.goldRate!}'
+        : (t.ratePerGram != null ? '₹${t.ratePerGram}' : '-');
 
     final weightText = '${(t.grams).toStringAsFixed(4)}g';
     final discountPct = t.discountPercentage;
@@ -1430,7 +1752,39 @@ class _PassbookScreenState extends State<PassbookScreen> {
         }
 
         return Column(
-          children: rewards.map((reward) {
+          children: [
+            if (provider.totalTransactionDiscount > 0)
+              Container(
+                width: double.infinity,
+                margin: const EdgeInsets.only(bottom: 10),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 10,
+                ),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFE8F7EE),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: const Color(0xFFBFE6CF)),
+                ),
+                child: Row(
+                  children: [
+                    const Icon(
+                      Icons.local_offer_outlined,
+                      size: 16,
+                      color: Color(0xFF168348),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Total transaction discount earned: '
+                        '₹${provider.totalTransactionDiscount.toStringAsFixed(2)}',
+                        style: p(11, FontWeight.w600, const Color(0xFF168348)),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ...rewards.map((reward) {
             final date = reward.date;
             final isDiscount =
                 reward.type.toLowerCase().contains('discount');
@@ -1496,6 +1850,7 @@ class _PassbookScreenState extends State<PassbookScreen> {
               ),
             );
           }).toList(),
+          ],
         );
       },
     );

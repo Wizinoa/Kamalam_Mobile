@@ -5,7 +5,12 @@
 //    level "schemes"   -> ?schemeType=daily|monthly|anytime
 //    level "instances" -> ?schemeType=...&schemeId=... (transactions
 //                         are embedded inside each instance)
+//  Common filters: assetType, join (1|2|...), status. `joinTabs`
+//  carries the unfiltered per-join counts; level "instances" also
+//  returns `currentCycle` / `history` splits.
 // ─────────────────────────────────────────────────────────────
+
+import 'package:my_app/Models/savings_common_models.dart';
 
 /// One row of the "types" level: totals per schemeType.
 class HistorySchemeType {
@@ -141,6 +146,16 @@ class HistoryInstance {
   final double totalDiscount;
   final List<HistoryTransaction> transactions;
 
+  // ── join / cycle fields (new savings API) ──
+  /// 1 = first time joined, 2 = second time, ...
+  final int joinNo;
+  final String joinLabel;
+  final int cycleNo;
+  final String cycleLabel;
+
+  /// True for the latest cycle; false = previous cycle (history).
+  final bool isCurrentCycle;
+
   const HistoryInstance({
     required this.userSavingsObjectId,
     required this.savingsId,
@@ -154,6 +169,11 @@ class HistoryInstance {
     required this.totalGold,
     required this.totalDiscount,
     required this.transactions,
+    this.joinNo = 0,
+    this.joinLabel = '',
+    this.cycleNo = 0,
+    this.cycleLabel = '',
+    this.isCurrentCycle = true,
   });
 
   factory HistoryInstance.fromJson(Map<String, dynamic> json) {
@@ -172,6 +192,11 @@ class HistoryInstance {
       transactions: (json['transactions'] as List<dynamic>? ?? [])
           .map((e) => HistoryTransaction.fromJson(e as Map<String, dynamic>))
           .toList(),
+      joinNo: _toInt(json['joinNo']),
+      joinLabel: (json['joinLabel'] ?? '').toString(),
+      cycleNo: _toInt(json['cycleNo']),
+      cycleLabel: (json['cycleLabel'] ?? json['joinLabel'] ?? '').toString(),
+      isCurrentCycle: json['isCurrentCycle'] != false,
     );
   }
 }
@@ -180,23 +205,57 @@ class HistoryInstance {
 /// [level] is filled; the others stay empty.
 class SavingsHistoryDrilldown {
   final String level;
+  final List<SavingsJoinTab> joinTabs;
   final List<HistorySchemeType> types;
   final List<HistoryScheme> schemes;
+
+  /// level "instances" — every row in `data`.
   final List<HistoryInstance> instances;
+
+  /// level "instances" — latest-cycle rows (isCurrentCycle == true).
+  final List<HistoryInstance> currentCycle;
+
+  /// level "instances" — previous cycles / closed records.
+  final List<HistoryInstance> history;
 
   const SavingsHistoryDrilldown({
     required this.level,
     required this.types,
     required this.schemes,
     required this.instances,
+    this.joinTabs = const [],
+    this.currentCycle = const [],
+    this.history = const [],
   });
 
   factory SavingsHistoryDrilldown.fromJson(Map<String, dynamic> json) {
     final level = (json['level'] ?? '').toString().toLowerCase();
     final data = (json['data'] as List<dynamic>? ?? []);
 
+    List<HistoryInstance> parseInstances(dynamic raw) =>
+        (raw as List<dynamic>? ?? [])
+            .whereType<Map<String, dynamic>>()
+            .map(HistoryInstance.fromJson)
+            .toList();
+
+    final all = level == 'instances'
+        ? data
+              .whereType<Map<String, dynamic>>()
+              .map(HistoryInstance.fromJson)
+              .toList()
+        : const <HistoryInstance>[];
+
+    // Fall back to deriving the split from isCurrentCycle.
+    var current = parseInstances(json['currentCycle']);
+    var history = parseInstances(json['history']);
+    if (level == 'instances' && current.isEmpty && history.isEmpty) {
+      current = all.where((e) => e.isCurrentCycle).toList();
+      history = all.where((e) => !e.isCurrentCycle).toList();
+    }
+
     return SavingsHistoryDrilldown(
       level: level,
+      joinTabs: SavingsJoinTab.listFrom(json['joinTabs']),
       types: level == 'types'
           ? data
                 .map((e) => HistorySchemeType.fromJson(e as Map<String, dynamic>))
@@ -207,11 +266,9 @@ class SavingsHistoryDrilldown {
                 .map((e) => HistoryScheme.fromJson(e as Map<String, dynamic>))
                 .toList()
           : const [],
-      instances: level == 'instances'
-          ? data
-                .map((e) => HistoryInstance.fromJson(e as Map<String, dynamic>))
-                .toList()
-          : const [],
+      instances: all,
+      currentCycle: current,
+      history: history,
     );
   }
 }

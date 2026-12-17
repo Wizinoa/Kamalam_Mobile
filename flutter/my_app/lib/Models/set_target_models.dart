@@ -53,6 +53,8 @@ class SavingsTargetData {
   final double savedWeight;
   final double achievedPercentage;
   final String status; // 'active' | 'completed' | etc.
+  final double monthlyInstallment;
+  final DateTime? maturityDate;
   final DateTime? createdAt;
   final DateTime? updatedAt;
 
@@ -66,6 +68,8 @@ class SavingsTargetData {
     required this.savedWeight,
     required this.achievedPercentage,
     required this.status,
+    this.monthlyInstallment = 0,
+    this.maturityDate,
     this.createdAt,
     this.updatedAt,
   });
@@ -87,6 +91,11 @@ class SavingsTargetData {
           (json['achievedPercentage'] ?? json['targetAchievedPercentage'] ?? 0)
               .toDouble(),
       status: json['status'] ?? 'active',
+      monthlyInstallment:
+          (json['monthlyInstallment'] ?? 0).toDouble(),
+      maturityDate: json['maturityDate'] != null
+          ? DateTime.tryParse(json['maturityDate'].toString())
+          : null,
       createdAt: json['createdAt'] != null
           ? DateTime.tryParse(json['createdAt'])
           : null,

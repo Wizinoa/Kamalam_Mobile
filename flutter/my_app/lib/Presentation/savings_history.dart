@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:my_app/Api/savings_history_api.dart';
+import 'package:my_app/Models/savings_common_models.dart';
 import 'package:my_app/Models/savings_history_drilldown_models.dart';
 import 'package:my_app/Utils/passbook_invoice.dart';
 import 'package:intl/intl.dart';
@@ -50,8 +51,20 @@ class _SavingsHistoryState extends State<SavingsHistory> {
 
   // ── Level "instances": enrollments of the selected scheme ──
   List<HistoryInstance> _instances = [];
+
+  /// Latest-cycle rows (isCurrentCycle) — main chips.
+  List<HistoryInstance> _currentCycle = [];
+
+  /// Previous cycles / closed records — "History" chips.
+  List<HistoryInstance> _historyInstances = [];
   bool _instancesLoading = false;
   int _instanceIndex = 0;
+
+  // ── Join filter ("1st time joined" / "2nd time joined" / ...) ──
+  // MONTHLY only; defaults to the 1st join. Counts come from
+  // `joinTabs` — always the UNFILTERED counts.
+  List<SavingsJoinTab> _joinTabs = [];
+  int? _selectedJoin = 1;
 
   // Index into _schemesForCurrentFilters (the tappable scheme buttons).
   int _schemeIndex = 0;
@@ -73,20 +86,45 @@ class _SavingsHistoryState extends State<SavingsHistory> {
       _schemesLoading = true;
       _allSchemes = [];
       _instances = [];
+      _currentCycle = [];
+      _historyInstances = [];
       _schemeIndex = 0;
       _instanceIndex = 0;
     });
 
+    // Join filter applies to MONTHLY only.
+    final join = _selectedJoin;
+
     final results = await Future.wait([
-      SavingsHistoryApi.getDrilldown(schemeType: 'daily'),
-      SavingsHistoryApi.getDrilldown(schemeType: 'monthly'),
-      SavingsHistoryApi.getDrilldown(schemeType: 'anytime'),
+      SavingsHistoryApi.getDrilldown(
+        schemeType: 'daily',
+      ),
+      SavingsHistoryApi.getDrilldown(
+        schemeType: 'monthly',
+        join: join,
+      ),
+      SavingsHistoryApi.getDrilldown(
+        schemeType: 'anytime',
+      ),
+      // joinTabs counts for monthly + selected metal (unfiltered counts).
+      SavingsHistoryApi.getDrilldown(
+        assetType: _assetTypes[_currentIndex],
+        schemeType: 'monthly',
+        join: join,
+      ),
     ]);
     if (!mounted) return;
 
+    final joinRes = results.length > 3 ? results[3] : null;
+    if (joinRes != null && joinRes.joinTabs.isNotEmpty) {
+      _joinTabs = joinRes.joinTabs;
+    }
+
     final entries = <_SchemeEntry>[];
     const types = ['daily', 'monthly', 'anytime'];
-    for (var i = 0; i < results.length; i++) {
+    // Only the first three calls are the per-type scheme lists —
+    // results[3] is the monthly joinTabs lookup (also "schemes" level).
+    for (var i = 0; i < types.length && i < results.length; i++) {
       final res = results[i];
       if (res == null || res.level != 'schemes') continue;
       for (final s in res.schemes) {
@@ -153,33 +191,74 @@ class _SavingsHistoryState extends State<SavingsHistory> {
     setState(() {
       _instancesLoading = true;
       _instances = [];
+      _currentCycle = [];
+      _historyInstances = [];
       _instanceIndex = 0;
     });
 
     final res = await SavingsHistoryApi.getDrilldown(
       schemeType: scheme.schemeType,
       schemeId: scheme.scheme.schemeId,
+      // Join filter applies to MONTHLY instances only.
+      join: scheme.schemeType == 'monthly' ? _selectedJoin : null,
     );
     if (!mounted) return;
 
-    final instances = res?.instances ?? <HistoryInstance>[];
-    instances.sort((a, b) {
-      final an = a.instanceNo ?? -(1 << 30);
-      final bn = b.instanceNo ?? -(1 << 30);
-      if (an != bn) return bn.compareTo(an);
-      final ad = a.joinedAt;
-      final bd = b.joinedAt;
-      if (ad == null && bd == null) return 0;
-      if (ad == null) return 1;
-      if (bd == null) return -1;
-      return bd.compareTo(ad);
-    });
+    List<HistoryInstance> sortInstances(List<HistoryInstance> list) {
+      final copy = List<HistoryInstance>.from(list);
+      copy.sort((a, b) {
+        final an = a.instanceNo ?? -(1 << 30);
+        final bn = b.instanceNo ?? -(1 << 30);
+        if (an != bn) return bn.compareTo(an);
+        final ad = a.joinedAt;
+        final bd = b.joinedAt;
+        if (ad == null && bd == null) return 0;
+        if (ad == null) return 1;
+        if (bd == null) return -1;
+        return bd.compareTo(ad);
+      });
+      return copy;
+    }
+
+    // Level "instances": `currentCycle` = latest enrollments,
+    // `history` = previous cycles / closed records.
+    final current = sortInstances(res?.currentCycle ?? const []);
+    final history = sortInstances(res?.history ?? const []);
+    final instances = [...current, ...history];
 
     setState(() {
       _instancesLoading = false;
       _instances = instances;
+      _currentCycle = current;
+      _historyInstances = history;
       _instanceIndex = 0;
+      // joinTabs are monthly-scoped — ignore other types' counts.
+      if (scheme.schemeType == 'monthly' &&
+          res != null &&
+          res.joinTabs.isNotEmpty) {
+        _joinTabs = res.joinTabs;
+      }
     });
+  }
+
+  /// Join filter chips ("All" / joinTabs from the API). Counts are
+  /// always the UNFILTERED ones — the API computes them before the
+  /// `join` filter is applied.
+  void _selectJoin(int? joinNo) {
+    if (_selectedJoin == joinNo) return;
+    setState(() => _selectedJoin = joinNo);
+    _loadSchemes();
+  }
+
+  /// Refreshes only the joinTabs counts for monthly + selected metal.
+  Future<void> _refreshJoinTabs() async {
+    final res = await SavingsHistoryApi.getDrilldown(
+      assetType: _assetTypes[_currentIndex],
+      schemeType: 'monthly',
+      join: _selectedJoin,
+    );
+    if (!mounted || res == null || res.joinTabs.isEmpty) return;
+    setState(() => _joinTabs = res.joinTabs);
   }
 
   void _selectMetal(int index) {
@@ -190,6 +269,7 @@ class _SavingsHistoryState extends State<SavingsHistory> {
       _instanceIndex = 0;
     });
     _loadInstances();
+    _refreshJoinTabs();
   }
 
   void _selectFrequency(int index) {
@@ -391,6 +471,13 @@ class _SavingsHistoryState extends State<SavingsHistory> {
                   // ── DAILY / MONTHLY / ANYTIME TABS ────────
                   _frequencyTabs(),
 
+                  const SizedBox(height: 10),
+
+                  // ── JOIN FILTER — MONTHLY ONLY ──
+                  // (joins exist per scheme cycle; only monthly is paid)
+                  if (_frequencyTypes[_frequencyIndex] == 'monthly')
+                    _joinTabsRow(),
+
                   const SizedBox(height: 14),
 
                   // ── SCHEME NAME BUTTONS (tap a scheme -> its data) ──
@@ -559,6 +646,81 @@ class _SavingsHistoryState extends State<SavingsHistory> {
     );
   }
 
+  // ── Join filter chips ("1st / 2nd time joined" — no "All") ──
+  Widget _joinTabsRow() {
+    if (_joinTabs.isEmpty) return const SizedBox.shrink();
+
+    final tabs = <({int? joinNo, String label, int count})>[
+      for (final t in _joinTabs)
+        (
+          joinNo: t.joinNo == 0 ? null : t.joinNo,
+          label: t.joinLabel,
+          count: t.count,
+        ),
+    ];
+
+    return SizedBox(
+      height: 32,
+      child: ListView.separated(
+        scrollDirection: Axis.horizontal,
+        physics: const BouncingScrollPhysics(),
+        itemCount: tabs.length,
+        separatorBuilder: (_, __) => const SizedBox(width: 8),
+        itemBuilder: (context, i) {
+          final tab = tabs[i];
+          final on = _selectedJoin == tab.joinNo;
+          return GestureDetector(
+            onTap: () => _selectJoin(tab.joinNo),
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 180),
+              alignment: Alignment.center,
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              decoration: BoxDecoration(
+                color: on ? _maroonVivid : Colors.white,
+                borderRadius: BorderRadius.circular(18),
+                border: Border.all(
+                  color: on ? _maroonVivid : Colors.grey.shade300,
+                ),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    tab.label.isEmpty ? 'Join ${tab.joinNo}' : tab.label,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      color: on ? Colors.white : Colors.grey.shade700,
+                    ),
+                  ),
+                  const SizedBox(width: 5),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 5,
+                      vertical: 1,
+                    ),
+                    decoration: BoxDecoration(
+                      color: on ? Colors.white24 : Colors.grey.shade200,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      '${tab.count}',
+                      style: TextStyle(
+                        fontSize: 9,
+                        fontWeight: FontWeight.w700,
+                        color: on ? Colors.white : Colors.grey.shade700,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
   // ── Scheme NAME buttons: tap one -> its instances + transactions ──
   Widget _schemeButtons(List<_SchemeEntry> schemes) {
     if (_schemesLoading) {
@@ -570,6 +732,11 @@ class _SavingsHistoryState extends State<SavingsHistory> {
         padding: EdgeInsets.all(12),
         child: Text('No schemes found'),
       );
+    }
+
+    // A lone scheme needs no selector — its instances load anyway.
+    if (schemes.length <= 1) {
+      return const SizedBox.shrink();
     }
 
     return LayoutBuilder(
@@ -638,49 +805,95 @@ class _SavingsHistoryState extends State<SavingsHistory> {
         child: Center(child: CircularProgressIndicator()),
       );
     }
-    if (_instances.isEmpty || (!isMonthly && _instances.length <= 1)) {
+    if (_instances.isEmpty ||
+        (!isMonthly && _instances.length <= 1 && _historyInstances.isEmpty)) {
       return const SizedBox.shrink();
     }
 
-    return SizedBox(
-      height: 34,
-      child: ListView.separated(
-        scrollDirection: Axis.horizontal,
-        physics: const BouncingScrollPhysics(),
-        itemCount: _instances.length,
-        separatorBuilder: (_, __) => const SizedBox(width: 8),
-        itemBuilder: (context, i) {
-          final inst = _instances[i];
-          final on = i == _instanceIndex;
-          final label = inst.schemeName.isNotEmpty
-              ? inst.schemeName
-              : 'Scheme ${inst.instanceNo ?? i + 1}';
+    Widget chip(HistoryInstance inst, int index, {bool isHistory = false}) {
+      final on = index == _instanceIndex;
+      final label = inst.schemeName.isNotEmpty
+          ? inst.schemeName
+          : 'Scheme ${inst.instanceNo ?? index + 1}';
 
-          return GestureDetector(
-            onTap: () => _selectInstance(i),
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 180),
-              alignment: Alignment.center,
-              padding: const EdgeInsets.symmetric(horizontal: 14),
-              decoration: BoxDecoration(
-                color: on ? _maroonVivid : Colors.white,
-                borderRadius: BorderRadius.circular(20),
-                border: Border.all(
-                  color: on ? _maroonVivid : Colors.grey.shade300,
-                ),
-              ),
-              child: Text(
-                label,
-                style: TextStyle(
-                  fontSize: 11,
-                  fontWeight: FontWeight.w600,
-                  color: on ? Colors.white : Colors.grey.shade700,
-                ),
+      return GestureDetector(
+        onTap: () => _selectInstance(index),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
+          alignment: Alignment.center,
+          padding: const EdgeInsets.symmetric(horizontal: 14),
+          decoration: BoxDecoration(
+            color: on
+                ? (isHistory ? Colors.grey.shade600 : _maroonVivid)
+                : Colors.white,
+            borderRadius: BorderRadius.circular(20),
+            border: Border.all(
+              color: on
+                  ? Colors.transparent
+                  : (isHistory
+                        ? const Color(0xFFD8D8D8)
+                        : Colors.grey.shade300),
+            ),
+          ),
+          child: Text(
+            label,
+            style: TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.w600,
+              color: on ? Colors.white : Colors.grey.shade700,
+            ),
+          ),
+        ),
+      );
+    }
+
+    final current = _currentCycle;
+    final history = _historyInstances;
+    // Fall back to the flat list when the API did not split cycles.
+    final currentList = current.isEmpty && history.isEmpty
+        ? _instances
+        : current;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SizedBox(
+          height: 34,
+          child: ListView.separated(
+            scrollDirection: Axis.horizontal,
+            physics: const BouncingScrollPhysics(),
+            itemCount: currentList.length,
+            separatorBuilder: (_, __) => const SizedBox(width: 8),
+            itemBuilder: (context, i) => chip(currentList[i], i),
+          ),
+        ),
+        if (history.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Text(
+            'History',
+            style: TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.w600,
+              color: Colors.grey.shade500,
+            ),
+          ),
+          const SizedBox(height: 6),
+          SizedBox(
+            height: 34,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              physics: const BouncingScrollPhysics(),
+              itemCount: history.length,
+              separatorBuilder: (_, __) => const SizedBox(width: 8),
+              itemBuilder: (context, j) => chip(
+                history[j],
+                currentList.length + j,
+                isHistory: true,
               ),
             ),
-          );
-        },
-      ),
+          ),
+        ],
+      ],
     );
   }
 
@@ -785,10 +998,13 @@ class _SavingsHistoryState extends State<SavingsHistory> {
               ),
             ],
           ),
-          if (inst.savingsId.isNotEmpty) ...[
+          if (inst.joinLabel.isNotEmpty || inst.savingsId.isNotEmpty) ...[
             const SizedBox(height: 6),
             Text(
-              'ID: ${inst.savingsId}',
+              [
+                if (inst.joinLabel.isNotEmpty) inst.joinLabel,
+                if (inst.savingsId.isNotEmpty) 'ID: ${inst.savingsId}',
+              ].join('  ·  '),
               style: TextStyle(fontSize: 10, color: Colors.grey.shade500),
             ),
           ],

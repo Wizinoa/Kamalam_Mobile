@@ -66,6 +66,11 @@ class _HomeScreenState extends State<HomeScreen> {
   int _dashboardPage = 0;
   int _dashboardSelectedTabIndex = 0;
 
+  /// Dashboard join filter ("1st / 2nd time joined") — MONTHLY tab
+  /// only. Defaults to the 1st join; counts come from /savings/summary
+  /// `joinTabs` (unfiltered).
+  int? _dashboardJoin = 1;
+
   // ── Monthly dashboard: scheme names from /savings/overview ──
   // Tap Monthly -> scheme buttons -> "Monthly Scheme N" chips -> cards.
   List<SavingsOverviewScheme> _monthlyOverviewSchemes = [];
@@ -926,11 +931,19 @@ class _HomeScreenState extends State<HomeScreen> {
           return 'daily';
         }
 
+        // Join filter ("Nth time joined") — MONTHLY ONLY: joins exist
+        // per scheme cycle and the user only pays monthly schemes, so
+        // Daily / Anytime cards are never filtered by it.
+        bool matchJoin(int joinNo) =>
+            _dashboardJoin == null || joinNo == _dashboardJoin;
+
         final dailyItems = savingsList
             .where((item) => getDashboardSchemeType(item) == 'daily')
             .toList();
         final monthlyItems = savingsList
-            .where((item) => getDashboardSchemeType(item) == 'monthly')
+            .where((item) =>
+                getDashboardSchemeType(item) == 'monthly' &&
+                matchJoin(item.joinNo))
             .toList();
         final anytimeItems = savingsList
             .where((item) => getDashboardSchemeType(item) == 'anytime')
@@ -975,7 +988,10 @@ class _HomeScreenState extends State<HomeScreen> {
             final monthlyCards = <SavingsOverviewInstance>[
               if (isMonthlyTab &&
                   _monthlyInstancesFor == _selectedMonthlySchemeId)
-                ..._monthlyInstances,
+                ..._monthlyInstances.where(
+                  (i) =>
+                      _dashboardJoin == null || i.joinNo == _dashboardJoin,
+                ),
             ]..sort((a, b) => a.instanceNo.compareTo(b.instanceNo));
 
             // Daily / Anytime keep using the flat /savings/summary rows.
@@ -996,7 +1012,10 @@ class _HomeScreenState extends State<HomeScreen> {
               }
 
               // ── Scheme names (overview "schemes" level) ──
-              final schemeRow = _monthlyOverviewSchemes.isEmpty
+              // Shown only when there are 2+ monthly schemes — a lone
+              // scheme needs no selector.
+              final schemeRow =
+                  _monthlyOverviewSchemes.length <= 1
                   ? const SizedBox.shrink()
                   : Padding(
                       padding: const EdgeInsets.only(top: 10),
@@ -1209,6 +1228,9 @@ class _HomeScreenState extends State<HomeScreen> {
                       tabButton(2),
                     ],
                   ),
+                  // Join chips only on the Monthly tab.
+                  if (isMonthlyTab)
+                    _dashboardJoinChips(provider, setTabState),
                   monthlySubTabs(),
                   const SizedBox(height: 12),
                   if (monthlyLoading)
@@ -1273,6 +1295,9 @@ class _HomeScreenState extends State<HomeScreen> {
                     tabButton(2),
                   ],
                 ),
+                // Join chips only on the Monthly tab.
+                if (isMonthlyTab)
+                  _dashboardJoinChips(provider, setTabState),
                 monthlySubTabs(),
                 const SizedBox(height: 12),
                 SizedBox(
@@ -1311,6 +1336,99 @@ class _HomeScreenState extends State<HomeScreen> {
           },
         );
       },
+    );
+  }
+
+  /// Join filter chips above the dashboard tabs ("All" / "1st time
+  /// joined" / "2nd time joined" ...). Counts come from
+  /// /savings/summary `joinTabs` — always the UNFILTERED counts.
+  Widget _dashboardJoinChips(
+    SavingsProvider provider,
+    StateSetter setTabState,
+  ) {
+    final tabs = provider.joinTabs;
+    if (tabs.isEmpty) return const SizedBox.shrink();
+
+    // Only the per-join chips (1st / 2nd time joined) — no "All".
+    final entries = <({int? joinNo, String label, int count})>[
+      for (final t in tabs)
+        (
+          joinNo: t.joinNo == 0 ? null : t.joinNo,
+          label: t.joinLabel,
+          count: t.count,
+        ),
+    ];
+
+    return Padding(
+      padding: const EdgeInsets.only(top: 8, bottom: 4),
+      child: SizedBox(
+        height: 32,
+        child: ListView.separated(
+          scrollDirection: Axis.horizontal,
+          physics: const BouncingScrollPhysics(),
+          itemCount: entries.length,
+          separatorBuilder: (_, __) => const SizedBox(width: 8),
+          itemBuilder: (context, i) {
+            final e = entries[i];
+            final on = _dashboardJoin == e.joinNo;
+            return GestureDetector(
+              onTap: () {
+                setTabState(() {
+                  _dashboardJoin = e.joinNo;
+                  _dashboardPage = 0;
+                });
+                if (_dashboardController.hasClients) {
+                  _dashboardController.jumpToPage(0);
+                }
+              },
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 180),
+                alignment: Alignment.center,
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                decoration: BoxDecoration(
+                  color: on ? _maroonLeft : Colors.white,
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(
+                    color: on ? _maroonLeft : const Color(0xFFE2E2E2),
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      e.label.isEmpty ? 'Join ${e.joinNo}' : e.label,
+                      style: _poppins(
+                        11,
+                        FontWeight.w600,
+                        on ? Colors.white : const Color(0xFF555555),
+                      ),
+                    ),
+                    const SizedBox(width: 5),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 5,
+                        vertical: 1,
+                      ),
+                      decoration: BoxDecoration(
+                        color: on ? Colors.white24 : const Color(0xFFEEEEEE),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Text(
+                        '${e.count}',
+                        style: _poppins(
+                          9,
+                          FontWeight.w700,
+                          on ? Colors.white : const Color(0xFF888888),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        ),
+      ),
     );
   }
 
@@ -2510,12 +2628,20 @@ class _HomeScreenState extends State<HomeScreen> {
             soleMonthlyScheme: monthlySchemes.length == 1,
           );
 
-          // Show every instance the backend returns (paid or not) so a
-          // newly added "Monthly Scheme N" is visible right away.
-          final rows = allRows;
+          // Pay Now selector: only the CURRENT cycle — previous join
+          // cycles (history) and closed/cancelled records are hidden.
+          // `allRows` still counts every enrollment for nextNo.
+          final rows = allRows
+              .where((r) {
+                if (!r.isCurrentCycle) return false;
+                final s = r.status.toLowerCase();
+                return s != 'closed' && s != 'cancelled';
+              })
+              .toList();
 
-          // Next "Monthly Scheme N": backend numbers ALL rows (paid or not).
-          final nextNo = allRows.length + 1;
+          // Next "Monthly Scheme N": counts only the visible
+          // current-cycle instances (hidden history/cycles excluded).
+          final nextNo = rows.length + 1;
 
           // Selected instance = tapped chip, else the first one.
           final storedId = _monthlySchemeInstances[m.id.toString()];
@@ -2565,6 +2691,9 @@ class _HomeScreenState extends State<HomeScreen> {
                     MaterialPageRoute(
                       builder: (_) => MonthlySchemeFormScreen(
                         preselectedSchemeId: m.id.toString(),
+                        // Same "Monthly Scheme N" number as the card
+                        // button — keeps both sides in sync.
+                        preselectedInstance: nextNo,
                       ),
                     ),
                   );
@@ -2756,6 +2885,50 @@ class _HomeScreenState extends State<HomeScreen> {
 
     final instances = status.instances;
 
+    // ── Join filter chips (1st / 2nd time joined) ──
+    // Built from this scheme's /savings/summary rows (same source as
+    // the card chips): joinNo + count per join, labels from the API.
+    final schemeRows = _monthlySavingsOf(scheme);
+    final joinTabs = <({int joinNo, String label, int count})>[];
+    {
+      final byJoin = <int, ({String label, int count})>{};
+      for (final r in schemeRows) {
+        final n = r.joinNo;
+        if (n <= 0) continue;
+        final e = byJoin[n];
+        final label = r.joinLabel.isNotEmpty
+            ? r.joinLabel
+            : (r.cycleLabel.isNotEmpty ? r.cycleLabel : 'Join $n');
+        byJoin[n] = (
+          label: e?.label ?? label,
+          count: (e?.count ?? 0) + 1,
+        );
+      }
+      final keys = byJoin.keys.toList()..sort();
+      for (final k in keys) {
+        joinTabs.add((
+          joinNo: k,
+          label: byJoin[k]!.label,
+          count: byJoin[k]!.count,
+        ));
+      }
+    }
+
+    /// joinNo of a status instance, resolved via the summary rows.
+    int? joinNoOf(SavingsStatusInstance inst) {
+      for (final r in schemeRows) {
+        if (inst.savingsId.isNotEmpty && r.savingsId == inst.savingsId) {
+          return r.joinNo;
+        }
+        if (inst.userSavingsId.isNotEmpty &&
+            (r.userSavingsObjectId == inst.userSavingsId ||
+                r.savingsId == inst.userSavingsId)) {
+          return r.joinNo;
+        }
+      }
+      return null;
+    }
+
     await showDialog<void>(
       context: context,
       builder: (dialogContext) {
@@ -2763,6 +2936,7 @@ class _HomeScreenState extends State<HomeScreen> {
         SavingsStatusData? details;
         var detailsLoading = false;
         var detailsError = '';
+        int? selectedJoin;
 
         Future<void> loadDetails(
           StateSetter setDialogState,
@@ -2795,6 +2969,14 @@ class _HomeScreenState extends State<HomeScreen> {
 
         return StatefulBuilder(
           builder: (context, setDialogState) {
+            // Instances filtered by the selected join chip
+            // (null = all joins).
+            final visibleInstances = selectedJoin == null
+                ? instances
+                : instances
+                      .where((i) => joinNoOf(i) == selectedJoin)
+                      .toList();
+
             return Dialog(
               shape: RoundedRectangleBorder(
                 borderRadius: BorderRadius.circular(20),
@@ -2829,17 +3011,109 @@ class _HomeScreenState extends State<HomeScreen> {
                         ],
                       ),
                       Text(
-                        '${instances.length} scheme${instances.length == 1 ? '' : 's'}',
+                        '${visibleInstances.length} scheme${visibleInstances.length == 1 ? '' : 's'}',
                         style: _poppins(
                           11.5,
                           FontWeight.w500,
                           const Color(0xFF8A7A5C),
                         ),
                       ),
+                      const SizedBox(height: 10),
+
+                      // ── Join chips (1st / 2nd time joined) ──
+                      if (joinTabs.isNotEmpty)
+                        SizedBox(
+                          height: 32,
+                          child: ListView.separated(
+                            scrollDirection: Axis.horizontal,
+                            physics: const BouncingScrollPhysics(),
+                            itemCount: joinTabs.length,
+                            separatorBuilder: (_, __) =>
+                                const SizedBox(width: 8),
+                            itemBuilder: (context, i) {
+                              final t = joinTabs[i];
+                              final on = selectedJoin == t.joinNo;
+                              return GestureDetector(
+                                onTap: () => setDialogState(() {
+                                  // Tapping the active chip clears it.
+                                  selectedJoin =
+                                      on ? null : t.joinNo;
+                                }),
+                                child: AnimatedContainer(
+                                  duration: const Duration(
+                                    milliseconds: 150,
+                                  ),
+                                  alignment: Alignment.center,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    gradient: on
+                                        ? const LinearGradient(
+                                            colors: [
+                                              Color(0xFF5A0015),
+                                              Color(0xFFE6003A),
+                                            ],
+                                          )
+                                        : null,
+                                    color: on ? null : Colors.white,
+                                    borderRadius: BorderRadius.circular(18),
+                                    border: Border.all(
+                                      color: on
+                                          ? Colors.transparent
+                                          : const Color(0xFFE8E2D5),
+                                    ),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Text(
+                                        t.label.isEmpty
+                                            ? 'Join ${t.joinNo}'
+                                            : t.label,
+                                        style: _poppins(
+                                          10.5,
+                                          FontWeight.w600,
+                                          on
+                                              ? Colors.white
+                                              : const Color(0xFF555555),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 5),
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 5,
+                                          vertical: 1,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: on
+                                              ? Colors.white24
+                                              : const Color(0xFFEEEEEE),
+                                          borderRadius:
+                                              BorderRadius.circular(8),
+                                        ),
+                                        child: Text(
+                                          '${t.count}',
+                                          style: _poppins(
+                                            9,
+                                            FontWeight.w700,
+                                            on
+                                                ? Colors.white
+                                                : const Color(0xFF888888),
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+                        ),
                       const SizedBox(height: 12),
 
                       // ── Instance tap buttons ──
-                      if (instances.isEmpty)
+                      if (visibleInstances.isEmpty)
                         Padding(
                           padding: const EdgeInsets.symmetric(vertical: 24),
                           child: Center(
@@ -2859,11 +3133,11 @@ class _HomeScreenState extends State<HomeScreen> {
                           child: ListView.separated(
                             scrollDirection: Axis.horizontal,
                             physics: const BouncingScrollPhysics(),
-                            itemCount: instances.length,
+                            itemCount: visibleInstances.length,
                             separatorBuilder: (_, __) =>
                                 const SizedBox(width: 8),
                             itemBuilder: (context, index) {
-                              final inst = instances[index];
+                              final inst = visibleInstances[index];
                               final isSelected = selected?.userSavingsId ==
                                   inst.userSavingsId;
                               return GestureDetector(

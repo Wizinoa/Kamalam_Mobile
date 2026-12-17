@@ -6,14 +6,12 @@ class SavingsHistoryProvider extends ChangeNotifier {
   bool _isLoading = false;
   bool get isLoading => _isLoading;
 
-  SavingsSummary? _summary;
-  SavingsSummary? get summary => _summary;
-
+  /// Flattened successful transactions of the selected metal, used by
+  /// the home screen's "already paid today / this month" checks.
+  /// The history endpoint is hierarchical now, so the API walks
+  /// types -> schemes -> instances and merges every transaction.
   List<SavingsTransaction> _transactions = [];
   List<SavingsTransaction> get transactions => _transactions;
-
-  int _transactionCount = 0;
-  int get transactionCount => _transactionCount;
 
   // Track if the asset has no savings data
   bool _hasNoData = false;
@@ -24,30 +22,24 @@ class SavingsHistoryProvider extends ChangeNotifier {
       _isLoading = true;
       _hasNoData = false;
       // Clear previous data before fetching new
-      _summary = null;
       _transactions = [];
-      _transactionCount = 0;
       notifyListeners();
 
-      final response = await SavingsHistoryApi.getSavingsHistory(assetType);
+      final txs = await SavingsHistoryApi.getAllTransactions(
+        assetType.isEmpty ? null : assetType,
+      );
 
-      if (response == null) {
+      if (txs == null) {
         _hasNoData = true;
-        _summary = null;
         _transactions = [];
-        _transactionCount = 0;
       } else {
-        _hasNoData = false;
-        _summary = response.summary;
-        _transactions = response.data;
-        _transactionCount = response.transactionCount;
+        _hasNoData = txs.isEmpty;
+        _transactions = txs;
       }
     } catch (e) {
       debugPrint('Savings History Error: $e');
       _hasNoData = true;
-      _summary = null;
       _transactions = [];
-      _transactionCount = 0;
     } finally {
       _isLoading = false;
       notifyListeners();
