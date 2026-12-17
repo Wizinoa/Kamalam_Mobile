@@ -2161,6 +2161,15 @@ class _HomeScreenState extends State<HomeScreen> {
       ? 'This month\'s payment is already done. You can pay again next month.'
       : 'Today\'s payment is already done. You can pay again tomorrow.';
 
+  /// "Dec 2026" style label.
+  String _monthLabel(DateTime d) {
+    const names = [
+      'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+      'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+    ];
+    return '${names[d.month - 1]} ${d.year}';
+  }
+
   // ============================================================
   // CLOSED SCHEMES  (status comes from fetchSavingsDetails)
   //   status == "active"      -> JOINED badge + PAY NOW works
@@ -2294,10 +2303,37 @@ class _HomeScreenState extends State<HomeScreen> {
 
     // Mobile present -> payment screen (same guards as a joined scheme)
 
-    // ✅ Daily & Anytime = one payment a day. Monthly = one payment per
-    // instance per month (blocked on the card via paidThisMonth /
-    // canPayThisMonth from /savings/summary).
+    // ✅ Daily & Anytime = one payment a day AND not before the
+    //    instance's Date of Joining (passbook `startDate` from
+    //    /savings/summary). Monthly = one payment per instance per
+    //    month (blocked on the card via paidThisMonth / canPayThisMonth).
     final schemeType = _typeOf(scheme);
+    if (schemeType == 'daily' || schemeType == 'anytime') {
+      // Joining-date guard: payments start only from the join date.
+      final rows = _monthlySavingsOf(scheme);
+      final joinDate = rows.isEmpty ? null : rows.first.startDate;
+      if (joinDate != null) {
+        final now = DateTime.now();
+        final today = DateTime(now.year, now.month, now.day);
+        final join =
+            DateTime(joinDate.year, joinDate.month, joinDate.day);
+        if (join.isAfter(today)) {
+          if (!mounted) return;
+          ScaffoldMessenger.of(context)
+            ..hideCurrentSnackBar()
+            ..showSnackBar(
+              SnackBar(
+                content: Text(
+                  'Payments start from your joining date '
+                  '(${joinDate.day} ${_monthLabel(joinDate)}).',
+                ),
+              ),
+            );
+          return;
+        }
+      }
+    }
+
     if ((schemeType == 'daily' || schemeType == 'anytime') &&
         _alreadyPaidThisPeriod(scheme)) {
       ScaffoldMessenger.of(context)
@@ -2500,22 +2536,15 @@ class _HomeScreenState extends State<HomeScreen> {
             'Higher ${_assetLabel(m)} savings',
           ];
 
-          // Monthly = one payment per instance per month. The backend
-          // /savings/summary already flags it: paidThisMonth / canPayThisMonth.
           final isJoined = row != null || m.joined == true;
-          final paidThisMonth = row != null &&
-              (row.paidThisMonth || !row.canPayThisMonth);
 
           return _schemeTypeCard(
             title: 'Monthly $_selectedMetal Scheme',
             description:
                 'One time payment for $months months with lock-in period.',
             points: monthlyPoints,
-            buttonText: paidThisMonth
-                ? 'Paid This Month'
-                : (isJoined ? 'Pay Now' : 'Join Now'),
+            buttonText: isJoined ? 'Pay Now' : 'Join Now',
             isJoined: isJoined,
-            disabled: paidThisMonth,
             icon: Icons.calendar_month_rounded,
             illustration: 'assets/images/scheme_monthly.png',
             gradient: lightGradient,
@@ -2560,20 +2589,6 @@ class _HomeScreenState extends State<HomeScreen> {
                   });
             },
             onTap: () {
-              // Already paid this month -> block before opening payment.
-              if (paidThisMonth) {
-                ScaffoldMessenger.of(context)
-                  ..hideCurrentSnackBar()
-                  ..showSnackBar(
-                    SnackBar(
-                      content: Text(
-                        'This month\'s payment is already done for this '
-                        'scheme. You can pay again next month.',
-                      ),
-                    ),
-                  );
-                return;
-              }
               // Pay Now -> send the SELECTED instance's savings id.
               // No instance -> new enrollment (no savings id).
               _startScheme(

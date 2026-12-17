@@ -212,6 +212,59 @@ class _DidigoldScreenState extends State<DidigoldScreen> {
     ).showSnackBar(SnackBar(content: Text(message)));
   }
 
+  /// Error popup — used for validation + payment failures so the user
+  /// can't miss the backend/Razorpay message.
+  void _showErrorPopup(String message) {
+    showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(16),
+        ),
+        title: Row(
+          children: [
+            const Icon(
+              Icons.error_outline_rounded,
+              color: Color(0xFFC6003A),
+              size: 22,
+            ),
+            const SizedBox(width: 8),
+            Text(
+              'Payment Error',
+              style: GoogleFonts.poppins(
+                fontSize: 15,
+                fontWeight: FontWeight.w700,
+                color: const Color(0xFF212121),
+              ),
+            ),
+          ],
+        ),
+        content: Text(
+          message,
+          style: GoogleFonts.poppins(
+            fontSize: 13,
+            fontWeight: FontWeight.w500,
+            color: const Color(0xFF555555),
+            height: 1.4,
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: Text(
+              'OK',
+              style: GoogleFonts.poppins(
+                fontSize: 13,
+                fontWeight: FontWeight.w700,
+                color: const Color(0xFFC6003A),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   // ============================================================
   // AMOUNT / WEIGHT HELPERS
   // ============================================================
@@ -1146,7 +1199,7 @@ class _DidigoldScreenState extends State<DidigoldScreen> {
   // ✅ STEP 1: Create order on backend FIRST, then open Razorpay
   void _openRazorpayCheckout() async {
     if (!_agreed) {
-      _showMessage("Please accept Terms & Conditions");
+      _showErrorPopup("Please accept Terms & Conditions");
       return;
     }
 
@@ -1157,13 +1210,13 @@ class _DidigoldScreenState extends State<DidigoldScreen> {
         : (_weight * _currentRate).round();
 
     if (finalAmount <= 0) {
-      _showMessage("Please enter valid amount");
+      _showErrorPopup("Please enter valid amount");
       return;
     }
 
     // ✅ Minimum is enforced here too (not while typing)
     if (finalAmount < _minDailyDeposit) {
-      _showMessage(
+      _showErrorPopup(
         "Minimum amount is ₹${formatIndianCurrency(_minDailyDeposit)}",
       );
       return;
@@ -1208,7 +1261,12 @@ class _DidigoldScreenState extends State<DidigoldScreen> {
     setState(() => _isProcessing = false);
 
     if (orderData == null) {
-      _showMessage("Failed to create order. Try again.");
+      // Show the backend's own error (e.g. "Scheme completed",
+      // "Already paid this month") when available.
+      _showErrorPopup(
+        paymentProvider.lastError ??
+            "Failed to create order. Try again.",
+      );
       return;
     }
 
@@ -1216,7 +1274,7 @@ class _DidigoldScreenState extends State<DidigoldScreen> {
     final razorpayOrderId = orderData['order']?['id'] as String?;
 
     if (razorpayOrderId == null || razorpayOrderId.isEmpty) {
-      _showMessage("Invalid order response from server.");
+      _showErrorPopup("Invalid order response from server.");
       return;
     }
 
@@ -1235,7 +1293,7 @@ class _DidigoldScreenState extends State<DidigoldScreen> {
       onSuccess: _handlePaymentSuccess,
       onError: _handlePaymentError,
       onExternalWallet: _handleExternalWallet,
-      onPluginError: _showMessage,
+      onPluginError: _showErrorPopup,
     );
   }
 
@@ -1277,7 +1335,12 @@ class _DidigoldScreenState extends State<DidigoldScreen> {
   }
 
   void _handlePaymentError(PaymentFailureResponse response) {
-    _showMessage('Payment failed. Please try again.');
+    final msg = response.message;
+    _showErrorPopup(
+      (msg != null && msg.isNotEmpty)
+          ? 'Payment failed: $msg'
+          : 'Payment failed. Please try again.',
+    );
   }
 
   void _handleExternalWallet(ExternalWalletResponse response) {

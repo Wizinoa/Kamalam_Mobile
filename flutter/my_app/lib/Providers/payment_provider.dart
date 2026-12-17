@@ -6,6 +6,17 @@ import 'package:my_app/Models/payment_models.dart';
 class PaymentProvider extends ChangeNotifier {
   bool isLoading = false;
 
+  /// Backend error message from the last failed order/instant call
+  /// (e.g. "Scheme completed (400)"). Null on success.
+  String? lastError;
+
+  /// Strips the "Exception: " prefix for display.
+  static String _cleanError(Object e) {
+    var msg = e.toString();
+    if (msg.startsWith('Exception: ')) msg = msg.substring(11);
+    return msg;
+  }
+
   // ✅ Returns full map so screen can read order.id
   Future<Map<String, dynamic>?> createPayment({
     required String amount,
@@ -15,6 +26,7 @@ class PaymentProvider extends ChangeNotifier {
     String? savingsId,
   }) async {
     isLoading = true;
+    lastError = null;
     notifyListeners();
 
     final model = PaymentModel(
@@ -25,7 +37,12 @@ class PaymentProvider extends ChangeNotifier {
       savingsId: savingsId,
     );
 
-    final data = await PaymentApi.createPayment(model);
+    Map<String, dynamic>? data;
+    try {
+      data = await PaymentApi.createPayment(model);
+    } catch (e) {
+      lastError = _cleanError(e);
+    }
 
     isLoading = false;
     notifyListeners();
@@ -39,12 +56,18 @@ class PaymentProvider extends ChangeNotifier {
     required String amount,
   }) async {
     isLoading = true;
+    lastError = null;
     notifyListeners();
 
-    final data = await PaymentApi.joinMonthlyScheme(
-      schemeId: schemeId,
-      amount: amount,
-    );
+    Map<String, dynamic>? data;
+    try {
+      data = await PaymentApi.joinMonthlyScheme(
+        schemeId: schemeId,
+        amount: amount,
+      );
+    } catch (e) {
+      lastError = _cleanError(e);
+    }
 
     isLoading = false;
     notifyListeners();
@@ -59,12 +82,18 @@ class PaymentProvider extends ChangeNotifier {
     required String amount,
   }) async {
     isLoading = true;
+    lastError = null;
     notifyListeners();
 
-    final data = await PaymentApi.payMonthlyScheme(
-      userSavingsId: userSavingsId,
-      amount: amount,
-    );
+    Map<String, dynamic>? data;
+    try {
+      data = await PaymentApi.payMonthlyScheme(
+        userSavingsId: userSavingsId,
+        amount: amount,
+      );
+    } catch (e) {
+      lastError = _cleanError(e);
+    }
 
     isLoading = false;
     notifyListeners();
@@ -78,6 +107,7 @@ class PaymentProvider extends ChangeNotifier {
     required String paymentMethod,
   }) async {
     isLoading = true;
+    lastError = null;
     notifyListeners();
 
     final model = InstantPaymentModels(
@@ -86,7 +116,12 @@ class PaymentProvider extends ChangeNotifier {
       paymentMethod: paymentMethod,
     );
 
-    final data = await PaymentApi.instantPayment(model);
+    Map<String, dynamic>? data;
+    try {
+      data = await PaymentApi.instantPayment(model);
+    } catch (e) {
+      lastError = _cleanError(e);
+    }
 
     isLoading = false;
     notifyListeners();

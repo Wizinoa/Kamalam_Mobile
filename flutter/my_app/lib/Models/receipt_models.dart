@@ -28,6 +28,14 @@ class ReceiptModel {
   final String? schemeDisplayName;
   final int? instanceNo;
 
+  // Scheme completion fields echoed on each receipt row.
+  final String? schemeStatus;
+  final String? schemeStatusLabel;
+  final bool? canDeposit;
+  final DateTime? completedAt;
+  final String? completionReason;
+  final String? claimMessage;
+
 
   ReceiptModel({
     required this.id,
@@ -51,6 +59,12 @@ class ReceiptModel {
     this.paymentStatus,
     this.schemeDisplayName,
     this.instanceNo,
+    this.schemeStatus,
+    this.schemeStatusLabel,
+    this.canDeposit,
+    this.completedAt,
+    this.completionReason,
+    this.claimMessage,
   });
 
   static double _toDouble(dynamic value) {
@@ -98,6 +112,14 @@ class ReceiptModel {
       instanceNo: json['instanceNo'] is num
           ? (json['instanceNo'] as num).toInt()
           : null,
+      schemeStatus: json['schemeStatus']?.toString(),
+      schemeStatusLabel: json['schemeStatusLabel']?.toString(),
+      canDeposit: json['canDeposit'] is bool ? json['canDeposit'] as bool : null,
+      completedAt: json['completedAt'] == null
+          ? null
+          : DateTime.tryParse(json['completedAt'].toString()),
+      completionReason: json['completionReason']?.toString(),
+      claimMessage: json['claimMessage']?.toString(),
     );
   }
 }

@@ -12,11 +12,12 @@ class PaymentApi {
     String path,
     Map<String, dynamic> body,
   ) async {
-    try {
-      final token = await LocalStorage.getToken();
-      if (token == null) throw Exception("User not logged in");
+    final token = await LocalStorage.getToken();
+    if (token == null) throw Exception("User not logged in");
 
-      final response = await http.post(
+    http.Response response;
+    try {
+      response = await http.post(
         Uri.parse("${AppEnv.baseUrl}$path"),
         headers: {
           "Content-Type": "application/json",
@@ -24,18 +25,27 @@ class PaymentApi {
         },
         body: jsonEncode(body),
       );
-
-      final data = jsonDecode(response.body);
-
-      if (response.statusCode == 200 || response.statusCode == 201) {
-        return data; // ✅ { success, order: { id: "order_xxx" }, deposit: {...} }
-      }
-
-      print("Create Order Error ($path): ${response.body}");
-      return null;
-    } catch (e) {
-      return null;
+    } catch (_) {
+      throw Exception("Network error. Please check your connection.");
     }
+
+    Map<String, dynamic> data;
+    try {
+      final decoded = jsonDecode(response.body);
+      data = decoded is Map<String, dynamic> ? decoded : {};
+    } catch (_) {
+      data = {};
+    }
+
+    if (response.statusCode == 200 || response.statusCode == 201) {
+      return data; // ✅ { success, order: { id: "order_xxx" }, deposit: {...} }
+    }
+
+    // Surface the backend's own error message (e.g. "Scheme completed",
+    // "Already paid this month") instead of a generic failure.
+    final message =
+        data['message']?.toString() ?? 'Failed to create order';
+    throw Exception('$message (${response.statusCode})');
   }
 
   // ✅ Daily / Anytime schemes (and generic deposit create)
@@ -78,21 +88,22 @@ class PaymentApi {
   static Future<Map<String, dynamic>?> instantPayment(
     InstantPaymentModels model,
   ) async {
+    final token = await LocalStorage.getToken();
+
+    if (token == null) {
+      throw Exception("User not logged in");
+    }
+
+    final url = Uri.parse("${AppEnv.baseUrl}/api/v1/instant/create");
+    final body = {
+      "assetType": model.assetType,
+      "grams": num.parse(model.grams.toString()),
+      "paymentMethod": model.paymentMethod,
+    };
+
+    http.Response response;
     try {
-      final token = await LocalStorage.getToken();
-
-      if (token == null) {
-        throw Exception("User not logged in");
-      }
-
-      final url = Uri.parse("${AppEnv.baseUrl}/api/v1/instant/create");
-      final body = {
-        "assetType": model.assetType,
-        "grams": num.parse(model.grams.toString()),
-        "paymentMethod": model.paymentMethod,
-      };
-
-      final response = await http.post(
+      response = await http.post(
         url,
         headers: {
           "Content-Type": "application/json",
@@ -100,17 +111,24 @@ class PaymentApi {
         },
         body: jsonEncode(body),
       );
-
-      final data = jsonDecode(response.body);
-
-      if (response.statusCode == 200 || response.statusCode == 201) {
-        return data;
-      }
-      print("Create Payment Error: ${response.body}");
-      return null;
-    } catch (e) {
-      return null;
+    } catch (_) {
+      throw Exception("Network error. Please check your connection.");
     }
+
+    Map<String, dynamic> data;
+    try {
+      final decoded = jsonDecode(response.body);
+      data = decoded is Map<String, dynamic> ? decoded : {};
+    } catch (_) {
+      data = {};
+    }
+
+    if (response.statusCode == 200 || response.statusCode == 201) {
+      return data;
+    }
+    final message =
+        data['message']?.toString() ?? 'Failed to create payment';
+    throw Exception('$message (${response.statusCode})');
   }
 
   // ============================================================

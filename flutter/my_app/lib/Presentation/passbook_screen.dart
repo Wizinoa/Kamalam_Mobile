@@ -5,6 +5,7 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:intl/intl.dart';
 import 'package:my_app/Api/passbook_api.dart';
 import 'package:my_app/Models/passbook_models.dart';
+import 'package:my_app/Models/receipt_models.dart';
 import 'package:my_app/Models/scheme_models.dart';
 import 'package:my_app/Presentation/home_screen.dart';
 import 'package:my_app/Presentation/monthly_scheme_form_screen.dart';
@@ -458,9 +459,30 @@ class _PassbookScreenState extends State<PassbookScreen> {
                     ),
                   ),
                   const SizedBox(height: 18),
-                  _buildTxnHeader(p),
-                  const SizedBox(height: 10),
-                  _buildTransactions(),
+                  // Wider-than-screen table: columns keep a readable
+                  // size and the user scrolls sideways for the rest.
+                  LayoutBuilder(
+                    builder: (context, constraints) {
+                      final tableWidth =
+                          constraints.maxWidth < 660
+                              ? 660.0
+                              : constraints.maxWidth;
+                      return SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        physics: const BouncingScrollPhysics(),
+                        child: SizedBox(
+                          width: tableWidth,
+                          child: Column(
+                            children: [
+                              _buildTxnHeader(p),
+                              const SizedBox(height: 10),
+                              _buildTransactions(),
+                            ],
+                          ),
+                        ),
+                      );
+                    },
+                  ),
                 ] else ...[
                   Align(
                     alignment: Alignment.centerLeft,
@@ -753,7 +775,8 @@ class _PassbookScreenState extends State<PassbookScreen> {
     final statusText = data.statusLabel.isNotEmpty
         ? data.statusLabel
         : data.status;
-    final statusColor = data.status.toLowerCase() == 'active'
+    final s = data.status.toLowerCase();
+    final statusColor = s == 'active' || s == 'completed'
         ? const Color(0xFF168348)
         : const Color(0xFFC62828);
 
@@ -787,24 +810,7 @@ class _PassbookScreenState extends State<PassbookScreen> {
                     style: p(12, FontWeight.w700, Colors.white),
                   ), 
                 ),
-                if (statusText.isNotEmpty)
-                  Container(
-                    margin: const EdgeInsets.only(left: 8),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 2,
-                    ),
-                    decoration: BoxDecoration(
-                      color: statusColor.withValues(alpha: 0.18),
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: Text(
-                      statusText,
-                      style: p(9, FontWeight.w600, Colors.white),
-                    ),
-                  )
-                else
-                  const Icon(Icons.help, color: Colors.white, size: 14),
+                const Icon(Icons.info_outline, color: Colors.white70, size: 16),
               ],
             ),
           ),
@@ -906,10 +912,147 @@ class _PassbookScreenState extends State<PassbookScreen> {
             ),
           ),
           // Remaining time
-       
+
+          // Status at the bottom — Active (green) / Completed / Closed.
+          if (statusText.isNotEmpty) ...[
+            const SizedBox(height: 14),
+            Row(
+              children: [
+                Text(
+                  'Status',
+                  style: p(12, FontWeight.w400, const Color(0xFF7A7A7A)),
+                ),
+                const Spacer(),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: statusColor.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(
+                      color: statusColor.withValues(alpha: 0.4),
+                    ),
+                  ),
+                  child: Text(
+                    statusText,
+                    style: p(12, FontWeight.w700, statusColor),
+                  ),
+                ),
+              ],
+            ),
+          ],
+
+          // Scheme completion status echoed on the receipts payload
+          // (admin completed / closed / claim info).
+          ..._schemeStatusSection(p),
         ],
       ),
     );
+  }
+
+  /// Scheme completion block from the receipts payload: schemeStatus /
+  /// schemeStatusLabel / completedAt / completionReason / claimMessage.
+  /// Shown under the instance card's Status row when present.
+  List<Widget> _schemeStatusSection(
+    TextStyle Function(double, FontWeight, Color) p,
+  ) {
+    ReceiptModel? rs;
+    for (final r in context.read<ReceiptsProvider>().receipts) {
+      if ((r.schemeStatusLabel ?? r.schemeStatus ?? '').isNotEmpty) {
+        rs = r;
+        break;
+      }
+    }
+    if (rs == null) return const [];
+
+    final label = (rs.schemeStatusLabel ?? rs.schemeStatus ?? '')
+        .toString();
+    final st = (rs.schemeStatus ?? '').toLowerCase();
+    final color = st == 'completed' || st == 'active'
+        ? const Color(0xFF168348)
+        : const Color(0xFFC62828);
+
+    Widget row(String k, String v, {Color? vColor}) => Padding(
+          padding: const EdgeInsets.symmetric(vertical: 3),
+          child: Row(
+            children: [
+              Text(k, style: p(11, FontWeight.w400, Colors.grey.shade600)),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text(
+                  v,
+                  textAlign: TextAlign.right,
+                  style: p(11, FontWeight.w600, vColor ?? const Color(0xFF2D2D2D)),
+                ),
+              ),
+            ],
+          ),
+        );
+
+    return [
+      const SizedBox(height: 14),
+      Container(
+        width: double.infinity,
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+        decoration: BoxDecoration(
+          color: const Color(0xFFF7F7F7),
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: const Color(0xFFE6E6E6)),
+        ),
+        child: Column(
+          children: [
+            Row(
+              children: [
+                Text(
+                  'Scheme Status',
+                  style: p(12, FontWeight.w600, const Color(0xFF2D2D2D)),
+                ),
+                const Spacer(),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 4,
+                  ),
+                  decoration: BoxDecoration(
+                    color: color.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: color.withValues(alpha: 0.4),
+                    ),
+                  ),
+                  child: Text(
+                    label,
+                    style: p(11, FontWeight.w700, color),
+                  ),
+                ),
+              ],
+            ),
+            if (rs.completedAt != null)
+              row(
+                'Completed On',
+                DateFormat('dd MMM yyyy, hh:mm a').format(
+                  rs.completedAt!.toLocal(),
+                ),
+              ),
+            if ((rs.completionReason ?? '').isNotEmpty)
+              row('Reason', rs.completionReason!),
+            if (rs.canDeposit == false)
+              row('Deposits', 'Closed', vColor: const Color(0xFFC62828)),
+            if ((rs.claimMessage ?? '').isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(
+                  rs.claimMessage!,
+                  textAlign: TextAlign.center,
+                  style: p(11, FontWeight.w500, Colors.grey.shade600),
+                ),
+              ),
+          ],
+        ),
+      ),
+    ];
   }
 
   // ============================================================
@@ -1157,6 +1300,14 @@ class _PassbookScreenState extends State<PassbookScreen> {
     final discountPct = t.discountPercentage;
     final hasDiscount = discountPct != null && discountPct > 0;
 
+    // Scheme completion status echoed on the receipt (Completed etc.).
+    final schemeStatus =
+        (t.schemeStatusLabel ?? t.schemeStatus ?? '').toString();
+    final schemeStatusColor =
+        (t.schemeStatus ?? '').toString().toLowerCase() == 'completed'
+            ? const Color(0xFF1565C0)
+            : const Color(0xFFC62828);
+
     return Container(
       margin: const EdgeInsets.only(bottom: 8),
       padding: const EdgeInsets.symmetric(
@@ -1173,16 +1324,32 @@ class _PassbookScreenState extends State<PassbookScreen> {
       ),
       child: Row(
         children: [
-          // Status
+          // Status (+ scheme status label underneath)
           Expanded(
             flex: _colStatus,
-            child: const Align(
-              alignment: Alignment.centerLeft,
-              child: Icon(
-                Icons.check_circle,
-                size: 14,
-                color: Color(0xFF79D09C),
-              ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Align(
+                  alignment: Alignment.centerLeft,
+                  child: Icon(
+                    Icons.check_circle,
+                    size: 14,
+                    color: Color(0xFF79D09C),
+                  ),
+                ),
+                if (schemeStatus.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 2),
+                    child: Text(
+                      schemeStatus,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: p(8, FontWeight.w700, schemeStatusColor),
+                    ),
+                  ),
+              ],
             ),
           ),
           // Date
