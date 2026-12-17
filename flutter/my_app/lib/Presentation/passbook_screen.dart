@@ -959,7 +959,7 @@ class _PassbookScreenState extends State<PassbookScreen> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         SizedBox(
-          height: 1,
+          height: 34,
           child: ListView.separated(
             scrollDirection: Axis.horizontal,
             physics: const BouncingScrollPhysics(),
