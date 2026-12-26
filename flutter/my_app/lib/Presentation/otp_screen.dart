@@ -56,7 +56,7 @@ class _OtpScreenState extends State<OtpScreen> with WidgetsBindingObserver {
     // Request focus and show keyboard after build
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _requestFocusWithDelay();
-      // _resendOtp();
+      _resendOtp();
     });
   }
 
@@ -192,86 +192,68 @@ class _OtpScreenState extends State<OtpScreen> with WidgetsBindingObserver {
     }
   }
 
-Future<void> _resendOtp() async {
-  if (_isTimerActive || _isResending) return;
+  Future<void> _resendOtp() async {
+    if (_isTimerActive || _isResending) return;
 
-  setState(() {
-    _isResending = true;
-  });
+    setState(() {
+      _isResending = true;
+    });
 
-  try {
-    final provider = Provider.of<AuthProvider>(
-      context,
-      listen: false,
-    );
+    try {
+      final provider = Provider.of<AuthProvider>(context, listen: false);
 
-    bool otpSent = false;
+      bool otpSent = false;
 
-    if (widget.mobile.isNotEmpty) {
-      try {
-        await provider.sendOtp(
-          widget.mobile,
-          isEmail: false,
-        );
-        otpSent = true;
-      } catch (mobileError) {
-        if (widget.email.isNotEmpty && _isValidEmail(widget.email)) {
-          await provider.sendOtp(
-            widget.email,
-            isEmail: true,
-          );
+      if (widget.mobile.isNotEmpty) {
+        try {
+          await provider.sendOtp(widget.mobile, isEmail: false);
           otpSent = true;
+        } catch (mobileError) {
+          if (widget.email.isNotEmpty && _isValidEmail(widget.email)) {
+            await provider.sendOtp(widget.email, isEmail: true);
+            otpSent = true;
 
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text("Mobile OTP failed. OTP sent to email"),
-              ),
-            );
+            if (mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(
+                  content: Text("Mobile OTP failed. OTP sent to email"),
+                ),
+              );
+            }
           }
         }
+      } else if (widget.email.isNotEmpty && _isValidEmail(widget.email)) {
+        await provider.sendOtp(widget.email, isEmail: true);
+        otpSent = true;
       }
-    } else if (widget.email.isNotEmpty && _isValidEmail(widget.email)) {
-      await provider.sendOtp(
-        widget.email,
-        isEmail: true,
+
+      if (!otpSent) {
+        throw Exception("No valid mobile number or email found");
+      }
+
+      if (!mounted) return;
+
+      _startTimer();
+
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text("OTP sent successfully")));
+
+      _requestFocusWithDelay();
+    } catch (e) {
+      if (!mounted) return;
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(e.toString().replaceAll("Exception: ", ""))),
       );
-      otpSent = true;
-    }
-
-    if (!otpSent) {
-      throw Exception("No valid mobile number or email found");
-    }
-
-    if (!mounted) return;
-
-    _startTimer();
-
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-        content: Text("OTP resent successfully"),
-      ),
-    );
-
-    _requestFocusWithDelay();
-  } catch (e) {
-    if (!mounted) return;
-
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          e.toString().replaceAll("Exception: ", ""),
-        ),
-      ),
-    );
-  } finally {
-    if (mounted) {
-      setState(() {
-        _isResending = false;
-      });
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isResending = false;
+        });
+      }
     }
   }
-}
 
   // Helper method to validate email
   bool _isValidEmail(String email) {
@@ -343,7 +325,9 @@ Future<void> _resendOtp() async {
                       child: GestureDetector(
                         onTap: () {
                           FocusScope.of(context).requestFocus(_focusNode);
-                          SystemChannels.textInput.invokeMethod('TextInput.show');
+                          SystemChannels.textInput.invokeMethod(
+                            'TextInput.show',
+                          );
                         },
                         child: Column(
                           children: [
@@ -384,7 +368,9 @@ Future<void> _resendOtp() async {
                             GestureDetector(
                               onTap: () {
                                 FocusScope.of(context).requestFocus(_focusNode);
-                                SystemChannels.textInput.invokeMethod('TextInput.show');
+                                SystemChannels.textInput.invokeMethod(
+                                  'TextInput.show',
+                                );
                               },
                               child: Row(
                                 mainAxisAlignment:
@@ -445,24 +431,24 @@ Future<void> _resendOtp() async {
                                         ),
                                       )
                                     : _isResending
-    ? const SizedBox(
-        width: 18,
-        height: 18,
-        child: CircularProgressIndicator(
-          strokeWidth: 2,
-          color: Color(0xFFE52D27),
-        ),
-      )
-    : GestureDetector(
-        onTap: _resendOtp,
-        child: const Text(
-          "Resend Now",
-          style: TextStyle(
-            color: Color(0xFFE52D27),
-            fontWeight: FontWeight.bold,
-          ),
-        ),
-      ),
+                                    ? const SizedBox(
+                                        width: 18,
+                                        height: 18,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 2,
+                                          color: Color(0xFFE52D27),
+                                        ),
+                                      )
+                                    : GestureDetector(
+                                        onTap: _resendOtp,
+                                        child: const Text(
+                                          "Resend Now",
+                                          style: TextStyle(
+                                            color: Color(0xFFE52D27),
+                                            fontWeight: FontWeight.bold,
+                                          ),
+                                        ),
+                                      ),
                               ],
                             ),
 

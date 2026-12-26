@@ -92,16 +92,14 @@ class _SavingsHistoryState extends State<SavingsHistory> {
       _instanceIndex = 0;
     });
 
-    // Join filter applies to MONTHLY only.
-    final join = _selectedJoin;
-
+    // Join filter applies to MONTHLY instances only. Schemes are fetched
+    // unfiltered; the latest join is applied client-side in _loadInstances.
     final results = await Future.wait([
       SavingsHistoryApi.getDrilldown(
         schemeType: 'daily',
       ),
       SavingsHistoryApi.getDrilldown(
         schemeType: 'monthly',
-        join: join,
       ),
       SavingsHistoryApi.getDrilldown(
         schemeType: 'anytime',
@@ -110,7 +108,6 @@ class _SavingsHistoryState extends State<SavingsHistory> {
       SavingsHistoryApi.getDrilldown(
         assetType: _assetTypes[_currentIndex],
         schemeType: 'monthly',
-        join: join,
       ),
     ]);
     if (!mounted) return;
@@ -119,6 +116,7 @@ class _SavingsHistoryState extends State<SavingsHistory> {
     if (joinRes != null && joinRes.joinTabs.isNotEmpty) {
       _joinTabs = joinRes.joinTabs;
     }
+    _selectedJoin = _visibleJoinNo(_joinTabs);
 
     final entries = <_SchemeEntry>[];
     const types = ['daily', 'monthly', 'anytime'];
@@ -199,8 +197,6 @@ class _SavingsHistoryState extends State<SavingsHistory> {
     final res = await SavingsHistoryApi.getDrilldown(
       schemeType: scheme.schemeType,
       schemeId: scheme.scheme.schemeId,
-      // Join filter applies to MONTHLY instances only.
-      join: scheme.schemeType == 'monthly' ? _selectedJoin : null,
     );
     if (!mounted) return;
 
@@ -222,8 +218,28 @@ class _SavingsHistoryState extends State<SavingsHistory> {
 
     // Level "instances": `currentCycle` = latest enrollments,
     // `history` = previous cycles / closed records.
-    final current = sortInstances(res?.currentCycle ?? const []);
-    final history = sortInstances(res?.history ?? const []);
+    final currentAll = sortInstances(res?.currentCycle ?? const []);
+    final historyAll = sortInstances(res?.history ?? const []);
+
+    // joinTabs are monthly-scoped — ignore other types' counts. Only the
+    // latest join is displayed; earlier joins stay in the response but
+    // are hidden here (not removed).
+    final instanceTabs = (scheme.schemeType == 'monthly' &&
+            res != null &&
+            res.joinTabs.isNotEmpty)
+        ? res.joinTabs
+        : _joinTabs;
+    final latestJoin = scheme.schemeType == 'monthly'
+        ? _visibleJoinNo(instanceTabs)
+        : null;
+
+    List<HistoryInstance> onlyLatest(List<HistoryInstance> list) =>
+        latestJoin == null
+            ? list
+            : list.where((e) => e.joinNo == latestJoin).toList();
+
+    final current = onlyLatest(currentAll);
+    final history = onlyLatest(historyAll);
     final instances = [...current, ...history];
 
     setState(() {
@@ -232,11 +248,11 @@ class _SavingsHistoryState extends State<SavingsHistory> {
       _currentCycle = current;
       _historyInstances = history;
       _instanceIndex = 0;
-      // joinTabs are monthly-scoped — ignore other types' counts.
-      if (scheme.schemeType == 'monthly' &&
-          res != null &&
-          res.joinTabs.isNotEmpty) {
-        _joinTabs = res.joinTabs;
+      if (scheme.schemeType == 'monthly') {
+        if (res != null && res.joinTabs.isNotEmpty) {
+          _joinTabs = res.joinTabs;
+        }
+        _selectedJoin = latestJoin;
       }
     });
   }
@@ -255,10 +271,12 @@ class _SavingsHistoryState extends State<SavingsHistory> {
     final res = await SavingsHistoryApi.getDrilldown(
       assetType: _assetTypes[_currentIndex],
       schemeType: 'monthly',
-      join: _selectedJoin,
     );
     if (!mounted || res == null || res.joinTabs.isEmpty) return;
-    setState(() => _joinTabs = res.joinTabs);
+    setState(() {
+      _joinTabs = res.joinTabs;
+      _selectedJoin = _visibleJoinNo(res.joinTabs);
+    });
   }
 
   void _selectMetal(int index) {
@@ -268,8 +286,7 @@ class _SavingsHistoryState extends State<SavingsHistory> {
       _schemeIndex = 0;
       _instanceIndex = 0;
     });
-    _loadInstances();
-    _refreshJoinTabs();
+    _refreshJoinTabs().whenComplete(() => _loadInstances());
   }
 
   void _selectFrequency(int index) {
@@ -316,6 +333,17 @@ class _SavingsHistoryState extends State<SavingsHistory> {
       count += e.scheme.schemeCount > 0 ? e.scheme.schemeCount : 1;
     }
     return count;
+  }
+
+  /// The join to display: the highest join number, but only when a
+  /// 2nd-or-later join exists. A lone 1st join returns null so nothing
+  /// is filtered and no chip is shown.
+  int? _visibleJoinNo(List<SavingsJoinTab> tabs) {
+    var latest = 0;
+    for (final t in tabs) {
+      if (t.joinNo > latest) latest = t.joinNo;
+    }
+    return latest > 1 ? latest : null;
   }
 
   // ============================================================
@@ -650,14 +678,21 @@ class _SavingsHistoryState extends State<SavingsHistory> {
   Widget _joinTabsRow() {
     if (_joinTabs.isEmpty) return const SizedBox.shrink();
 
+    // Only a 2nd-or-later join gets a chip (e.g. "2nd time joined"
+    // alone). A lone 1st join is hidden and everything is shown.
+    final visible = _visibleJoinNo(_joinTabs);
+    if (visible == null) return const SizedBox.shrink();
+
     final tabs = <({int? joinNo, String label, int count})>[
       for (final t in _joinTabs)
-        (
-          joinNo: t.joinNo == 0 ? null : t.joinNo,
-          label: t.joinLabel,
-          count: t.count,
-        ),
+        if (t.joinNo == visible)
+          (
+            joinNo: t.joinNo,
+            label: t.joinLabel,
+            count: t.count,
+          ),
     ];
+    if (tabs.isEmpty) return const SizedBox.shrink();
 
     return SizedBox(
       height: 32,

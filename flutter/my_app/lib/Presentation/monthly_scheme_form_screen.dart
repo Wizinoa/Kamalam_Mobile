@@ -159,16 +159,29 @@ class _MonthlySchemeFormScreenState
 
         // p.schemeId / p.allocatedId = "SCH-..." display code,
         // s.schemeCode = same code, s.id = Mongo _id.
-        if ((s.schemeCode.isNotEmpty &&
+        final idMatched =
+            (s.schemeCode.isNotEmpty &&
                 (p.schemeId == s.schemeCode ||
                     p.allocatedId == s.schemeCode)) ||
-            (s.id.isNotEmpty && p.schemeId == s.id)) {
+            (s.id.isNotEmpty && p.schemeId == s.id);
+
+        // Row ids belong to a DIFFERENT scheme -> the base-name match
+        // is coincidental (backend names instances "<scheme> N").
+        final rowIds = <String>{p.schemeId, p.allocatedId}..remove('');
+        final schemeIds = <String>{s.schemeCode, s.id}..remove('');
+        final idsConflict =
+            rowIds.isNotEmpty && schemeIds.isNotEmpty && !idMatched;
+
+        if (idMatched ||
+            (!idsConflict &&
+                _baseSchemeName(p.schemeName) ==
+                    _baseSchemeName(s.name) &&
+                p.assetType.toLowerCase() ==
+                    s.assetType.toLowerCase())) {
           return true;
         }
 
-        return _baseSchemeName(p.schemeName) == _baseSchemeName(s.name) &&
-            p.assetType.toLowerCase() ==
-                s.assetType.toLowerCase();
+        return false;
       }).fold<int>(
         // Schemes-level rows: schemeCount = number of enrollments.
         0,
@@ -210,7 +223,13 @@ class _MonthlySchemeFormScreenState
           item.schemeId.trim(),
           item.schemeObjectId.trim(),
         }..remove('');
-        if (rowIds.any(ids.contains)) return true;
+        final matchesId = rowIds.any(ids.contains);
+        // Row ids belong to a DIFFERENT scheme -> base-name match is
+        // coincidental; don't count it for this scheme.
+        final idsConflict =
+            ids.isNotEmpty && rowIds.isNotEmpty && !matchesId;
+        if (matchesId) return true;
+        if (idsConflict) return false;
         return schemeBase.isNotEmpty &&
             baseName(item.schemeName) == schemeBase;
       }).toList();

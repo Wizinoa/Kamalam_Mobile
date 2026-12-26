@@ -66,11 +66,6 @@ class _HomeScreenState extends State<HomeScreen> {
   int _dashboardPage = 0;
   int _dashboardSelectedTabIndex = 0;
 
-  /// Dashboard join filter ("1st / 2nd time joined") — MONTHLY tab
-  /// only. Defaults to the 1st join; counts come from /savings/summary
-  /// `joinTabs` (unfiltered).
-  int? _dashboardJoin = 1;
-
   // ── Monthly dashboard: scheme names from /savings/overview ──
   // Tap Monthly -> scheme buttons -> "Monthly Scheme N" chips -> cards.
   List<SavingsOverviewScheme> _monthlyOverviewSchemes = [];
@@ -892,6 +887,15 @@ class _HomeScreenState extends State<HomeScreen> {
           return const SizedBox.shrink();
         }
 
+        // Only a 2nd-or-later join filters the Monthly tab — a lone 1st
+        // join shows everything and its chip is hidden. Counts come
+        // from /savings/summary `joinTabs` (unfiltered).
+        final latestJoinNo = provider.joinTabs.fold<int>(
+          0,
+          (m, t) => t.joinNo > m ? t.joinNo : m,
+        );
+        final int? activeJoin = latestJoinNo > 1 ? latestJoinNo : null;
+
         // Read the scheme type from the model when available. For older API
         // responses, fall back to the scheme name. This keeps the dashboard
         // independent from the Saving Schemes section below.
@@ -935,7 +939,7 @@ class _HomeScreenState extends State<HomeScreen> {
         // per scheme cycle and the user only pays monthly schemes, so
         // Daily / Anytime cards are never filtered by it.
         bool matchJoin(int joinNo) =>
-            _dashboardJoin == null || joinNo == _dashboardJoin;
+            activeJoin == null || joinNo == activeJoin;
 
         final dailyItems = savingsList
             .where((item) => getDashboardSchemeType(item) == 'daily')
@@ -989,8 +993,7 @@ class _HomeScreenState extends State<HomeScreen> {
               if (isMonthlyTab &&
                   _monthlyInstancesFor == _selectedMonthlySchemeId)
                 ..._monthlyInstances.where(
-                  (i) =>
-                      _dashboardJoin == null || i.joinNo == _dashboardJoin,
+                  (i) => activeJoin == null || i.joinNo == activeJoin,
                 ),
             ]..sort((a, b) => a.instanceNo.compareTo(b.instanceNo));
 
@@ -1349,15 +1352,25 @@ class _HomeScreenState extends State<HomeScreen> {
     final tabs = provider.joinTabs;
     if (tabs.isEmpty) return const SizedBox.shrink();
 
-    // Only the per-join chips (1st / 2nd time joined) — no "All".
+    // Only a 2nd-or-later join gets a chip (e.g. "2nd time joined"
+    // alone). A lone 1st join is hidden and everything is shown.
+    final latestJoinNo = tabs.fold<int>(
+      0,
+      (m, t) => t.joinNo > m ? t.joinNo : m,
+    );
+    if (latestJoinNo <= 1) return const SizedBox.shrink();
+
+    final activeJoin = latestJoinNo;
     final entries = <({int? joinNo, String label, int count})>[
       for (final t in tabs)
-        (
-          joinNo: t.joinNo == 0 ? null : t.joinNo,
-          label: t.joinLabel,
-          count: t.count,
-        ),
+        if (t.joinNo == latestJoinNo)
+          (
+            joinNo: t.joinNo,
+            label: t.joinLabel,
+            count: t.count,
+          ),
     ];
+    if (entries.isEmpty) return const SizedBox.shrink();
 
     return Padding(
       padding: const EdgeInsets.only(top: 8, bottom: 4),
@@ -1370,11 +1383,10 @@ class _HomeScreenState extends State<HomeScreen> {
           separatorBuilder: (_, __) => const SizedBox(width: 8),
           itemBuilder: (context, i) {
             final e = entries[i];
-            final on = _dashboardJoin == e.joinNo;
+            final on = e.joinNo == activeJoin;
             return GestureDetector(
               onTap: () {
                 setTabState(() {
-                  _dashboardJoin = e.joinNo;
                   _dashboardPage = 0;
                 });
                 if (_dashboardController.hasClients) {
@@ -2339,6 +2351,14 @@ class _HomeScreenState extends State<HomeScreen> {
       }..remove('');
       final matchesId = rowSchemeIds.any(ids.contains);
 
+      // The row carries scheme ids that belong to a DIFFERENT scheme
+      // product -> it is not this scheme's instance, even when the
+      // (base) name looks the same. The backend names monthly
+      // instances "<schemeName> N", so name matching alone collides
+      // across scheme products (e.g. a newly added scheme).
+      final idsConflict =
+          ids.isNotEmpty && rowSchemeIds.isNotEmpty && !matchesId;
+
       final type =
           (_tryField(() => d.schemeType) ?? _tryField(() => d.schemaType) ?? '')
               .toString()
@@ -2352,7 +2372,9 @@ class _HomeScreenState extends State<HomeScreen> {
           schemeBase.isNotEmpty &&
           baseName(item.schemeName) == schemeBase;
 
-      if (matchesId || matchesName || (soleMonthlyScheme && looksMonthly)) {
+      if (matchesId ||
+          (!idsConflict &&
+              (matchesName || (soleMonthlyScheme && looksMonthly)))) {
         rows.add(item);
       }
     }
@@ -2914,6 +2936,21 @@ class _HomeScreenState extends State<HomeScreen> {
       }
     }
 
+    // Show only a 2nd-or-later join chip (e.g. "2nd time joined" alone).
+    // A lone 1st join is hidden and every instance is shown.
+    if (joinTabs.isNotEmpty) {
+      final latest = joinTabs.fold<int>(
+        0,
+        (m, t) => t.joinNo > m ? t.joinNo : m,
+      );
+      if (latest > 1) {
+        joinTabs.removeWhere((t) => t.joinNo != latest);
+      } else {
+        joinTabs.clear();
+      }
+    }
+    final int? defaultJoin = joinTabs.isEmpty ? null : joinTabs.first.joinNo;
+
     /// joinNo of a status instance, resolved via the summary rows.
     int? joinNoOf(SavingsStatusInstance inst) {
       for (final r in schemeRows) {
@@ -2936,7 +2973,7 @@ class _HomeScreenState extends State<HomeScreen> {
         SavingsStatusData? details;
         var detailsLoading = false;
         var detailsError = '';
-        int? selectedJoin;
+        int? selectedJoin = defaultJoin;
 
         Future<void> loadDetails(
           StateSetter setDialogState,
@@ -3035,9 +3072,7 @@ class _HomeScreenState extends State<HomeScreen> {
                               final on = selectedJoin == t.joinNo;
                               return GestureDetector(
                                 onTap: () => setDialogState(() {
-                                  // Tapping the active chip clears it.
-                                  selectedJoin =
-                                      on ? null : t.joinNo;
+                                  selectedJoin = t.joinNo;
                                 }),
                                 child: AnimatedContainer(
                                   duration: const Duration(

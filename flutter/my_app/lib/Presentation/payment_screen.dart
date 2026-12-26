@@ -4,6 +4,8 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:intl/intl.dart';
+import 'package:my_app/Api/receipt_api.dart';
+import 'package:my_app/Models/receipt_models.dart';
 import 'package:my_app/Presentation/passbook_screen.dart';
 import 'package:my_app/Presentation/terms_and_conditions.dart';
 import 'package:my_app/Providers/gold_Provider.dart';
@@ -56,6 +58,11 @@ class DidigoldScreen extends StatefulWidget {
 class _DidigoldScreenState extends State<DidigoldScreen> {
   double _weight = 0;
   int _amount = 0;
+
+  /// Set for an EXISTING monthly instance that already paid: the next
+  /// payment must be for the SAME amount as the last paid installment.
+  /// Null -> free amount (new scheme / never-paid instance).
+  int? _lockedAmount;
   int _minDailyDeposit = 100;
   bool _agreed = false;
   bool _isAmountMode = true;
@@ -196,6 +203,59 @@ class _DidigoldScreenState extends State<DidigoldScreen> {
           ? _amount.toString()
           : _weight.toStringAsFixed(3);
     });
+
+    // Existing monthly instance that already paid -> lock the amount to
+    // the last paid installment (same rule as the backend expects).
+    final type = (scheme?.schemaType ?? '').toString().toLowerCase();
+    final isMonthly = type == 'monthly' ||
+        (type.isEmpty && widget.name.toLowerCase().contains('monthly'));
+    if (isMonthly &&
+        widget.savingsId != null &&
+        widget.savingsId!.isNotEmpty) {
+      await _loadLockedAmount();
+    }
+  }
+
+  /// Fetches the instance's receipts and locks [_lockedAmount] to the
+  /// most recent successful payment's amount. Does nothing when the
+  /// instance has no paid receipt yet (first payment stays free).
+  Future<void> _loadLockedAmount() async {
+    final result = await ReceiptsApi.fetchReceipts(widget.savingsId!);
+    if (!mounted) return;
+
+    ReceiptModel? latest;
+    for (final r in result.receipts) {
+      if (r.amount <= 0 || !_isSuccessfulReceipt(r)) continue;
+      final rDate = r.createdAt ?? DateTime(0);
+      final lDate = latest?.createdAt ?? DateTime(0);
+      if (latest == null || rDate.isAfter(lDate)) latest = r;
+    }
+    if (latest == null) return;
+
+    final locked = latest.amount.round();
+    if (locked <= 0) return;
+
+    setState(() {
+      _lockedAmount = locked;
+      _amount = locked;
+      if (_currentRate > 0) _weight = locked / _currentRate;
+      _controller.text = _isAmountMode
+          ? locked.toString()
+          : _weight.toStringAsFixed(3);
+    });
+  }
+
+  bool _isSuccessfulReceipt(ReceiptModel r) {
+    bool bad(String? v) {
+      final s = (v ?? '').toLowerCase();
+      return s.contains('fail') ||
+          s.contains('cancel') ||
+          s.contains('pending') ||
+          s.contains('reject');
+    }
+
+    if (bad(r.status) || bad(r.paymentStatus)) return false;
+    return true;
   }
 
   @override
@@ -270,6 +330,7 @@ class _DidigoldScreenState extends State<DidigoldScreen> {
   // ============================================================
 
   void _decrementWeight() {
+    if (_lockedAmount != null) return; // fixed installment amount
     setState(() {
       if (_isAmountMode) {
         if (_amount <= _minDailyDeposit) return;
@@ -287,6 +348,7 @@ class _DidigoldScreenState extends State<DidigoldScreen> {
   }
 
   void _incrementWeight() {
+    if (_lockedAmount != null) return; // fixed installment amount
     setState(() {
       if (_isAmountMode) {
         _amount += _amountStep;
@@ -595,6 +657,7 @@ class _DidigoldScreenState extends State<DidigoldScreen> {
                                 Expanded(
                                   child: GestureDetector(
                                     onTap: () {
+                                      if (_lockedAmount != null) return;
                                       setState(() {
                                         _isAmountMode = false;
                                         // ✅ keep weight in sync with the amount
@@ -650,7 +713,11 @@ class _DidigoldScreenState extends State<DidigoldScreen> {
                           child: Column(
                             children: [
                               Text(
-                                _isAmountMode ? 'Enter Amount' : 'Enter Weight',
+                                _lockedAmount != null
+                                    ? 'Fixed installment amount'
+                                    : (_isAmountMode
+                                        ? 'Enter Amount'
+                                        : 'Enter Weight'),
                                 style: p(
                                   14,
                                   FontWeight.w400,
@@ -666,6 +733,7 @@ class _DidigoldScreenState extends State<DidigoldScreen> {
                                     width: 120,
                                     child: TextField(
                                       controller: _controller,
+                                      readOnly: _lockedAmount != null,
                                       keyboardType:
                                           const TextInputType.numberWithOptions(
                                             decimal: true,
@@ -681,7 +749,10 @@ class _DidigoldScreenState extends State<DidigoldScreen> {
                                         isDense: true,
                                       ),
                                       onChanged: (value) {
-                                        if (value.isEmpty) return;
+                                        if (value.isEmpty ||
+                                            _lockedAmount != null) {
+                                          return;
+                                        }
 
                                         final double number =
                                             double.tryParse(value) ?? 0.0;
@@ -1205,9 +1276,10 @@ class _DidigoldScreenState extends State<DidigoldScreen> {
 
     if (_isProcessing) return; // prevent double tap
 
-    int finalAmount = _isAmountMode
-        ? _amount
-        : (_weight * _currentRate).round();
+    int finalAmount = _lockedAmount ??
+        (_isAmountMode
+            ? _amount
+            : (_weight * _currentRate).round());
 
     if (finalAmount <= 0) {
       _showErrorPopup("Please enter valid amount");

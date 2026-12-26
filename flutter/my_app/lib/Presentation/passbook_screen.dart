@@ -39,7 +39,6 @@ class _PassbookScreenState extends State<PassbookScreen> {
   // ── Level 1: scheme type tabs (Daily / Monthly / Anytime) ──
   String _selectedSchemeType = 'daily';
   List<PassbookModels> _typeRows = [];
-  bool _typesLoading = true;
 
   // ── Level 2: scheme products of the selected type (buttons) ──
   List<PassbookModels> _schemes = [];
@@ -112,15 +111,12 @@ class _PassbookScreenState extends State<PassbookScreen> {
   /// Level "types": schemeType totals. Picks the first tab that has data
   /// (Daily -> Monthly -> Anytime), then loads its schemes.
   Future<void> _loadTypes() async {
-    setState(() => _typesLoading = true);
-
     // Types level has no schemeType — join filter is monthly-only and
     // is applied from the schemes/instances calls instead.
     final res = await PassbookApi.fetchPassbook();
     if (!mounted) return;
 
     setState(() {
-      _typesLoading = false;
       _typeRows = res?.level == 'types' ? res!.data : const [];
     });
 
@@ -153,13 +149,10 @@ class _PassbookScreenState extends State<PassbookScreen> {
     });
     _clearHistory();
 
-    // Join filter applies to MONTHLY schemes only.
-    final join =
-        _selectedSchemeType == 'monthly' ? _selectedJoin : null;
-
+    // Join filter applies to MONTHLY instances only. Schemes are fetched
+    // unfiltered; the latest join is applied client-side in _loadInstances.
     final res = await PassbookApi.fetchPassbook(
       schemeType: _selectedSchemeType,
-      join: join,
     );
     if (!mounted) return;
 
@@ -167,10 +160,11 @@ class _PassbookScreenState extends State<PassbookScreen> {
       _schemesLoading = false;
       _schemes = res?.data ?? const [];
       // joinTabs are monthly-scoped — ignore other types' counts.
-      if (_selectedSchemeType == 'monthly' &&
-          res != null &&
-          res.joinTabs.isNotEmpty) {
-        _joinTabs = res.joinTabs;
+      if (_selectedSchemeType == 'monthly') {
+        if (res != null && res.joinTabs.isNotEmpty) {
+          _joinTabs = res.joinTabs;
+        }
+        _selectedJoin = _visibleJoinNo(_joinTabs);
       }
     });
 
@@ -213,7 +207,6 @@ class _PassbookScreenState extends State<PassbookScreen> {
     final res = await PassbookApi.fetchPassbook(
       schemeType: _selectedSchemeType,
       schemeId: scheme.schemeId,
-      join: _selectedSchemeType == 'monthly' ? _selectedJoin : null,
     );
     if (!mounted) return;
 
@@ -235,8 +228,28 @@ class _PassbookScreenState extends State<PassbookScreen> {
 
     // Level "instances": `currentCycle` = latest enrollments,
     // `history` = previous cycles / closed records.
-    final current = sortInstances(res?.currentCycle ?? const []);
-    final history = sortInstances(res?.history ?? const []);
+    final currentAll = sortInstances(res?.currentCycle ?? const []);
+    final historyAll = sortInstances(res?.history ?? const []);
+
+    // joinTabs are monthly-scoped — ignore other types' counts. Only the
+    // latest join is displayed; earlier joins stay in the response but
+    // are hidden here (not removed).
+    final instanceTabs = (_selectedSchemeType == 'monthly' &&
+            res != null &&
+            res.joinTabs.isNotEmpty)
+        ? res.joinTabs
+        : _joinTabs;
+    final latestJoin = _selectedSchemeType == 'monthly'
+        ? _visibleJoinNo(instanceTabs)
+        : null;
+
+    List<PassbookModels> onlyLatest(List<PassbookModels> list) =>
+        latestJoin == null
+            ? list
+            : list.where((e) => e.joinNo == latestJoin).toList();
+
+    final current = onlyLatest(currentAll);
+    final history = onlyLatest(historyAll);
     final instances = [...current, ...history];
 
     setState(() {
@@ -245,11 +258,11 @@ class _PassbookScreenState extends State<PassbookScreen> {
       _currentCycle = current;
       _historyInstances = history;
       _instanceIndex = 0;
-      // joinTabs are monthly-scoped — ignore other types' counts.
-      if (_selectedSchemeType == 'monthly' &&
-          res != null &&
-          res.joinTabs.isNotEmpty) {
-        _joinTabs = res.joinTabs;
+      if (_selectedSchemeType == 'monthly') {
+        if (res != null && res.joinTabs.isNotEmpty) {
+          _joinTabs = res.joinTabs;
+        }
+        _selectedJoin = latestJoin;
       }
     });
 
@@ -443,11 +456,15 @@ class _PassbookScreenState extends State<PassbookScreen> {
     return amount.toStringAsFixed(0);
   }
 
-  int _countFor(String type) {
-    for (final t in _typeRows) {
-      if (t.schemeType.toLowerCase() == type) return t.schemeCount;
+  /// The join to display: the highest join number, but only when a
+  /// 2nd-or-later join exists. A lone 1st join returns null so nothing
+  /// is filtered and no chip is shown.
+  int? _visibleJoinNo(List<SavingsJoinTab> tabs) {
+    var latest = 0;
+    for (final t in tabs) {
+      if (t.joinNo > latest) latest = t.joinNo;
     }
-    return 0;
+    return latest > 1 ? latest : null;
   }
 
   final p = (double s, FontWeight w, Color c) =>
@@ -641,7 +658,6 @@ class _PassbookScreenState extends State<PassbookScreen> {
           final type = tab['type']!;
           final label = tab['label']!;
           final isSelected = _selectedSchemeType == type;
-          final count = _countFor(type);
 
           return Expanded(
             child: InkWell(
@@ -675,29 +691,6 @@ class _PassbookScreenState extends State<PassbookScreen> {
                         ),
                       ),
                     ),
-                    const SizedBox(width: 5),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 6,
-                        vertical: 2,
-                      ),
-                      decoration: BoxDecoration(
-                        color: isSelected
-                            ? Colors.white24
-                            : const Color(0xFFDADAE0),
-                        borderRadius: BorderRadius.circular(10),
-                      ),
-                      child: Text(
-                        _typesLoading ? '…' : '$count',
-                        style: p(
-                          10,
-                          FontWeight.w600,
-                          isSelected
-                              ? Colors.white
-                              : const Color(0xFF666666),
-                        ),
-                      ),
-                    ),
                   ],
                 ),
               ),
@@ -721,11 +714,17 @@ class _PassbookScreenState extends State<PassbookScreen> {
       return const SizedBox.shrink();
     }
 
-    // Only the per-join chips (1st / 2nd time joined) — no "All".
+    // Only a 2nd-or-later join gets a chip (e.g. "2nd time joined"
+    // alone). A lone 1st join is hidden and everything is shown.
+    final visible = _visibleJoinNo(_joinTabs);
+    if (visible == null) return const SizedBox.shrink();
+
     final tabs = <({int? joinNo, String label, int count})>[
       for (final t in _joinTabs)
-        (joinNo: t.joinNo == 0 ? null : t.joinNo, label: t.joinLabel, count: t.count),
+        if (t.joinNo == visible)
+          (joinNo: t.joinNo, label: t.joinLabel, count: t.count),
     ];
+    if (tabs.isEmpty) return const SizedBox.shrink();
 
     return SizedBox(
       height: 34,
